@@ -11,7 +11,10 @@ Manifest lines: "<uid> <gid> ./relative/path" (the output of
 volume mounted with ownership enabled). Several manifests may be given; later
 ones win.
 
-usage: hfs-chown.py IMAGE [MANIFEST...] [--default UID:GID] [--dry-run]
+--keep: change only the entries a manifest names and leave every other one as it is (for files
+added to a volume tvOS has already run on, whose own files have their right owners).
+
+usage: hfs-chown.py IMAGE [MANIFEST...] [--default UID:GID] [--keep] [--dry-run]
 """
 import struct, sys, unicodedata
 
@@ -100,6 +103,7 @@ def main():
     opts = [a for a in sys.argv[1:] if a.startswith('--')]
     default = (0, 0)
     dry = '--dry-run' in opts
+    keep = '--keep' in opts
     for o in opts:
         if o.startswith('--default='):
             u, g = o.split('=', 1)[1].split(':'); default = (int(u), int(g))
@@ -158,6 +162,8 @@ def main():
         dirty = False
         for rec, cnid in by_node.get(node, []):
             p = norm(path(cnid))
+            if keep and p not in want:
+                continue
             uid, gid = want.get(p, default)
             if p in want: matched += 1; seen.add(p)
             if (u32(data, rec + 32), u32(data, rec + 36)) != (uid, gid):

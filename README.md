@@ -6,15 +6,21 @@ Research port of Apple's XNU kernel, and later the tvOS userland and UI, to the 
 for the research, the findings and the phased plan.
 
 ## Status
-- XNU (xnu-12377.101.15, `DEVELOPMENT ARM64 BCM2711`) builds with Xcode 27.2 and boots in QEMU
-  raspi4b with 4 CPUs, GIC, PL011, IOKit, BSD and an HFS+ RAM root.
-- The source-built Darwin runtime and zsh reach a `darwin#` prompt. `console-test.py` passes.
-- A firmware framebuffer feeds XNU's video console ([screenshot](docs/first-framebuffer.png)).
-- tvOS 26.4 for Apple TV HD (AppleTV5,3) is verified to match our CPU and page size:
-  plain arm64, ARMv8.0, 4 KiB code-sign pages, ad-hoc signed.
-- Next: an SDHCI block driver so the 2.4 GB shared cache can live on disk, then AF_UNIX, Apple's
-  launchd, the framebuffer/IOSurface services, and backboardd/PineBoard with CoreAnimation's
-  software renderer.
+- **Kernel.** XNU (xnu-12377, `DEVELOPMENT ARM64 BCM2711`) builds with Xcode 27.2 and boots in
+  QEMU raspi4b with 4 CPUs, GIC, PL011, IOKit, BSD, networking (AF_UNIX) and a framebuffer console.
+- **Darwin console root.** The source-built Darwin runtime and zsh reach a `darwin#` prompt, from
+  a RAM disk or from the SD card (`rd=sd0`). `console-test.py` passes.
+- **tvOS 26.4 (Apple TV HD, AppleTV5,3) user space**, booting from a 16 GiB HFS+ SD image:
+  - Apple's `/sbin/launchd`, dyld and the 2.4 GB shared cache run on our kernel.
+  - Every launchd boot task completes: mount, data protection, FIPS POST, keybag,
+    usermanagerd and the job-cache loader.
+  - Daemons start next.
+  - Kernel stand-ins come from [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel):
+    AMFI/Sandbox, IOSurface, IOMobileFramebuffer, AppleKeyStore and others.
+  - The device identity is copied from the IPSW's own device tree.
+  - See [docs/TVOS-BRINGUP.md](docs/TVOS-BRINGUP.md) for each blocker and its fix.
+- **Goal:** backboardd + PineBoard (the tvOS UI) drawing through CoreAnimation's software renderer
+  into the Pi's framebuffer.
 
 ## Layout
 ```
@@ -24,6 +30,14 @@ scripts/build-all.sh            full build: kernel, runtime, console root, loade
 scripts/build-kernel.sh         XNU build/link (BOARD=BCM2711)
 scripts/build-kernel-archives.sh libpthread/HFS kernel archives built with XNU's own flags
 scripts/qemu-run.sh             headless QEMU boot, wait for a serial marker, screendump
+scripts/make-tvos-sd.sh         tvOS SD image: format, copy, first-boot files, job trim, ownership
+scripts/prepare-tvos-root.sh    first-boot files (persona.kb, migration plist, watchdog prefs)
+scripts/mount-tvos.sh           attach + mount build/sd/tvos.img on macOS (to inspect/edit)
+scripts/boot-tvos.sh            build the loader for an SD root and boot tvOS in QEMU
+tools/hfs-chown.py              rewrite file owners inside an HFS+ image offline (no sudo)
+tools/trim-jobs.py              drop launchd jobs for hardware we don't have
+tools/mkidentity-tv.py          device identity for the loader, from the IPSW DeviceTree
+docs/TVOS-BRINGUP.md            tvOS bring-up notebook: every blocker and its fix
 src/xnu-on-pi/      upstream superproject (branch rpi4-tvos holds our loader changes);
                     its xnu submodule is on branch rpi4-tvos too
 src/twilight-xnu/   reference: tvOS on Mi Box (read-only)
@@ -47,3 +61,15 @@ scripts/build-all.sh
 scripts/qemu-run.sh "darwin#" 300          # build/qemu/serial.log + screen.png
 make -C src/xnu-on-pi/loader run           # interactive serial console
 ```
+
+### tvOS
+```sh
+ipsw download ipsw --device AppleTV5,3 --build 23L243        # into deps/ipsw
+ipsw fw aea <system>.dmg.aea                                 # decrypt the system volume
+hdiutil attach -nobrowse -readonly -noverify -owners on \
+  -mountpoint deps/ipsw/extracted/mnt <system>.dmg
+ipsw img4 im4p extract Firmware/all_flash/DeviceTree.j42dap.im4p -o deps/ipsw/extracted/dt/dt.bin
+scripts/make-tvos-sd.sh                                      # build/sd/tvos.img (~10 GB used)
+scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
+```
+Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.

@@ -1,0 +1,214 @@
+# tvOS bring-up on QEMU raspi4b: lab notebook
+
+What it takes to run Apple's tvOS 26.4 (23L243, AppleTV5,3 "J42dAP") userland on our XNU for the
+Raspberry Pi 4, in the order the problems showed up. The kernel-side stand-ins come from
+[HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) (MIT/APSL), whose Darwin 26 notes
+(`Documentation/darwin26-boot.md`) were the map. Their kernel is the same xnu-12377.121.6 release as
+tansanrao's fork, so most of their patches applied as-is.
+
+## 1. The root file system: tvOS on an SD card
+
+The tvOS system volume is ~10 GB once decompressed, and the dyld shared cache alone is 2.4 GB:
+no RAM disk on a 2 GB Pi. So the root is an HFS+ (case-sensitive) volume on the SD card.
+
+**Kernel: `bsd/dev/arm/bcm_sdhci.c`.** A small SDHCI driver that publishes `/dev/sd0` and `/dev/rsd0`
+as BSD block/char devices (memdev-style `bdevsw`/`cdevsw`, `DKIOC*` ioctls).
+- Programmed I/O through the data port, 32-bit register accesses only: the BCM2835-family EMMC needs
+  32-bit accesses, and QEMU's model of it (caps `0x052134b4`) has no SDMA. PIO also avoids cache
+  maintenance and bounce buffers.
+- Card init: CMD0, CMD8, ACMD41 (HCS), CMD2, CMD3, CMD9 (CSD v1/v2 capacity), CMD7, ACMD6 (4-bit),
+  25 MHz. Reads/writes are CMD17/18/24/25 with auto-CMD12, 128 sectors per command.
+- Boot-args: `sdhci=0x...` sets the controller base. The default is `0xFE300000`, which QEMU wires
+  the card to; a real Pi 4 uses EMMC2 at `0xFE340000`. `sdclk=MHz` sets the base clock.
+- `rd=sd0` makes `IOFindBSDRoot` bring the card up and root on it (`iokit/bsddev/IOKitBSDInit.cpp`).
+- `bsd_init` skips root-volume authentication on BCM2711. There's no sealed system volume, so
+  `FSIOC_KERNEL_ROOTAUTH` panicked: "rootvp not authenticated after mounting".
+
+**The image: `build/sd/tvos.img`**, 16 GiB raw (QEMU wants a power-of-two SD size), sparse on the host.
+```sh
+ipsw fw aea ...                                   # 043-00671-281.dmg.aea -> 043-00671-281.dmg (APFS)
+hdiutil attach -nobrowse -readonly -noverify -mountpoint deps/ipsw/extracted/mnt deps/ipsw/extracted/043-00671-281.dmg
+mkfile -n 16g build/sd/tvos.img
+hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount build/sd/tvos.img   # -> /dev/diskN
+newfs_hfs -J -s -v tvOS /dev/diskN                # case-sensitive, journaled HFS+, no partition map
+diskutil mount -mountPoint build/sd/root /dev/diskN
+ditto --nopreserveHFSCompression --noacl deps/ipsw/extracted/mnt/ build/sd/root/
+```
+- `--nopreserveHFSCompression` decompresses every file. XNU's decmpfs needs the closed
+  AppleFSCompression kexts for LZVN/LZFSE, so compressed files would be unreadable.
+- **Ownership without sudo.** Files an ordinary user writes to an HFS+ image are recorded as that
+  user's (uid 501), so the whole system would be owned by `mobile`. `tools/hfs-chown.py` fixes this
+  offline. It walks the unmounted image's catalog B-tree and rewrites every record's
+  `HFSPlusBSDInfo` owner and group to 0:0, except for the paths a manifest names.
+  - The manifest (`build/sd/owners.txt`) comes from the IPSW volume mounted with `-owners on`:
+    9,834 entries that aren't 0:0, mostly `root:admin` apps plus a few daemon home directories.
+  - `scripts/prepare-tvos-root.sh` adds `owners-extra.txt` for the files we add.
+- `scripts/mount-tvos.sh` attaches and mounts the image. `scripts/boot-tvos.sh` always detaches it
+  before QEMU runs, so macOS and XNU never write the same volume.
+
+## 2. Apple's launchd, and dyld's shared cache
+
+With the SD root, `/sbin/launchd` (Apple's) is init. The first boot died in dyld:
+```
+shared_region: insert_submap(...): vm_map_enter(0x180000000,0x1c0000000,...) error 0x4
+Library not loaded: /usr/lib/libSystem.B.dylib ... (no such file, no dyld cache)
+```
+- `vm_shared_region_create` always gives a 64-bit shared region's submap 16 KiB map pages.
+- tansanrao's BCM2711 user maps use 4 KiB pages: the Cortex-A72 has no 16 KiB granule
+  (`ARM64_USER_PAGE_SHIFT`).
+- `vm_map_enter` refuses a submap whose page shift differs from the task's map.
+- Fix (`osfmk/vm/vm_shared_region.c`): on BCM2711, 64-bit shared regions use `ARM64_USER_PAGE_SHIFT`.
+
+HakiOS grows the shared region to 7 GiB for Darwin 27's cache. tvOS 26's cache is ~2 GiB, so BCM2711
+keeps Apple's 6 GiB. tvOS for the A8 is plain arm64: there's no PAC to strip, so the cache and
+corecrypto stay byte-for-byte Apple's, and the FIPS self-test passes unmodified.
+
+## 3. What came over from HakiOS
+
+| Piece | Where | Why tvOS needs it |
+| --- | --- | --- |
+| patches 0004-0007 | osfmk/ipc, osfmk/vm, bsd/kern, bsd/vfs | `rd=` hidden from `kern.bootargs` (launchd takes `rd=md0` for a restore ramdisk), `security.mac.lockdown_mode_state_public`, libxpc's message-filter query, `ATTR_CMN_FULLPATH`, exec diagnostics, `exec_deny` |
+| `kern_minimac.c` | bsd/kern | AMFI and Sandbox MAC policy stand-ins (platform binaries = ad-hoc CodeDirectories) |
+| `miniamfi*.c/.cpp` | libkern/amfi | the AMFI interface table: entitlements read from the code signature |
+| `Mini*.cpp` | iokit/Kernel | IOSurface, IOMobileFramebuffer, AppleKeyStore, IONetworkStack, FairPlay, IOHIDResource, IOReport |
+| networking | config | `NETWORK_BASE` back on (reverts tansanrao's 01630b36c): launchd and XPC need AF_UNIX |
+
+The Pi doesn't have HakiOS's UEFI loader log, board drivers, GPU or slow cores. Those hooks are
+answered by `osfmk/arm64/rpi_hakios_shim.c`: log lines go to the kernel console, and the display,
+GPU and backlight hooks report "nothing here". `MiniIOSurfaceDrawn()` always answers "drawn",
+since there's no GPU fence.
+
+`BCM2711PlatformExpert::start` starts the stand-ins. MiniIOMobileFramebuffer copies swapped
+IOSurfaces into the video console's framebuffer (`vinfo`), which the loader allocated from the
+VideoCore mailbox.
+
+## 4. launchd's boot tasks
+
+The boot tasks are a plist embedded in `/sbin/launchd` (`Boot` dictionary): `mount-phase-1/2`,
+`data-protection`, `fips`, `keybag`, `usermanagerd`, `launchd_cache_loader` and others.
+- `launchd_unsecure_cache=1` (boot-arg, in `scripts/boot-tvos.sh`) has launchd take
+  `System/Library/xpc/launchd.plist` without verifying `launchd.plist.sig`. That's what lets us trim
+  the job cache (below).
+- **keybag**: `keybagd --init` finds no `/private/var/keybags/systembag.kb` and no Secure Enclave,
+  prints "REBOOTING INTO RECOVERY MODE" and reboots. Every boot did the same. Two changes:
+  - MiniAppleKeyStore answers as a device without a passcode;
+  - on BCM2711 the kernel refuses user-space `reboot()` and logs the caller, unless `rpi_reboot=1`.
+  The boot task has `AllowCrash` and no `RequireSuccess`, so launchd carries on.
+- `prepare-tvos-root.sh` writes:
+  - `/private/var/keybags/persona.kb`, an empty v1 persona manifest. Without it usermanagerd aborts
+    and runningboardd/backboardd wait.
+  - the migration plist naming 23L243, so DataMigrator doesn't run.
+  - FrontBoard/BackBoard watchdog prefs (`FBDisableWatchdog`, `BKNoWatchdogs`, launch watchdog
+    scale 20), since TCG is slow.
+
+## 5. Jobs that can't run here
+
+`tools/trim-jobs.py ROOT` rewrites the job cache. It keeps the original as `launchd.plist.orig`
+and drops jobs for hardware we don't have:
+- **watchdogd**: finds no watchdog kext and traps; its exit panics the kernel.
+- PerfPowerServices: busy-loops; the kernel's `exec_deny` refuses it anyway.
+- Wi-Fi, Bluetooth, nearbyd, SEP, NFC, biometrics, software update, obliteration, restore, USB,
+  thermal monitor, osanalytics.
+
+371 of 395 jobs are kept.
+
+## 6. Device identity
+
+configd threw an uncaught NSException inside `SCPreferencesSetValue(prefs, "Model", nil)`: the
+hardware model was nil.
+- The frames were found by solving configd's ASLR slide from the return addresses (each must follow
+  a `bl`/`blr` in its `__text`), then reading the CFString it passed.
+- tvOS learns what it runs on from the device tree. `tools/mkidentity-tv.py` takes the root and
+  `/product` properties from the IPSW's `DeviceTree.j42dap.im4p` (`ipsw img4 im4p extract`).
+- The loader (`loader/Identity.c`, built with `IDENTITY=...`) copies them into its own tree, adding
+  `/product`, `/options` and `/chosen/display-size` (1280x720, scale 1).
+- Values iBoot fills in (serial number, region, model number) are given made-up values.
+- The generated `build/identity/identity.h` holds Apple data and isn't committed.
+
+## 7. NVRAM
+
+The loader's tree has an `/options` node, so IOKit starts its NVRAM driver. The driver needs the
+NVRAM that iBoot hands over in `/chosen`. Without it the kernel panicked: "IONVRAMCHRPHandler
+creation failed".
+
+`mkidentity-tv.py` now writes a third section, extra `/chosen` properties:
+- `nvram-bank-size` 0x2000 (J42d's own) and `nvram-bank-count`/`nvram-current-bank`;
+- an empty CHRP image in `nvram-proxy-data`: Apple header and one "common" partition, Adler-32 as
+  HakiOS builds it;
+- what iBoot reports about the chip: `chip-id` 0x7000, `board-id`, `unique-chip-id`,
+  `crypto-hash-method` sha1, the security fuses, MAC addresses;
+- an empty `/chosen/manifest-properties` node, which libimage4 opens at start.
+
+## 8. Reading what daemons say
+
+The interesting messages are in the unified log, and the device has no log reader.
+- `tools/trim-jobs.py --verbose label,...` gives those jobs `OS_ACTIVITY_DT_MODE=YES` and points
+  their stdout/stderr at `/dev/console`. Their `os_log` lines then appear on the serial port.
+- launchd's own log is written to `/private/var/log/com.apple.xpc.launchd/launchd.log` on the SD
+  image (`scripts/mount-tvos.sh` to read it).
+- There is no RTC, so the guest's clock reads 1969. Files the guest wrote are found by
+  `find -mtime +10000`, not `-newer`.
+- An abort prints the caller chain and the shared cache slide (`userabort:` lines). Symbolize with
+  `ipsw dyld a2s <dsc> $((addr - slide)) --cache build/dsc/a2s.cache`. The `--cache` path must be
+  writable; the mounted IPSW isn't.
+
+## 9. Containers: data protection and personas
+
+backboardd aborted in `-[BSSystemContainerForCurrentProcessPathProvider libraryPath]`, because
+`NSURL fileURLWithPath:` got nil. lsd had the same problem with its group container. Both get
+these paths from containermanagerd, which exited during startup:
+
+1. **"Failed to setclass(4) on directory ...: Inappropriate ioctl for device".** The kernel has no
+   `config_protect` and HFS+ has no cprotect. On BCM2711, `fcntl(F_SETPROTECTIONCLASS)` is now
+   accepted and every file reports class D, "no protection" (`bsd/kern/kern_descrip.c`).
+2. **"Failed to fetch persona list ... No such file or directory".**
+   - The BCM2711 config was missing `config_personas`; it's on now.
+   - Even with it, usermanagerd creates no persona for the mobile user. On an Apple TV that happens
+     during setup ("No user entries on the manifest, may be first creation/erase install scenario").
+   - containermanagerd then refuses every client ("client had incorrect persona").
+   - As HakiOS does on iOS, containermanagerd is told personas aren't supported:
+     `userland/libtvpi` replaces `+[MCMUserIdentityCache personasAreSupported]`.
+
+**Getting the library in.** launchd strips `DYLD_*` variables from job descriptions. HakiOS' kernel
+adds `DYLD_INSERT_LIBRARIES` itself at exec, for the programs named in the sysctl
+`kern.exec_inject`; the AMFI stand-in allows inserted libraries.
+- HakiOS' own init sets that sysctl. Here Apple's launchd is init, so on BCM2711 the kernel defaults
+  it to `/usr/local/lib/libtvpi.dylib containermanagerd backboardd`.
+- Boot-arg `exec_inject=LIB,NAME,...` overrides it (commas for spaces).
+- `libtvpi` is built against the tvOS 27.2 SDK (`userland/libtvpi/build.sh`) and ad-hoc signed.
+  `prepare-tvos-root.sh` installs it.
+
+## 10. The window server: drawing without a GPU
+
+Once it had its containers, backboardd behaved like a real window server:
+- it opened the framebuffer;
+- it created its page surfaces;
+- it started PineBoard and then PreBoard, the "alternate system app" for data migration;
+- it ran the Apple-logo boot overlay.
+
+But the screen stayed black. Every frame did `SwapBegin` then `SwapCancel`, never `SwapEnd`.
+- `MiniIOMobileFramebuffer` logs the user-space caller chain of the first `SwapCancel` calls
+  (`usercall:` lines, `user_call_trace()`). They come from
+  `CA::WindowServer::IOMFBDisplay::finish_update`, which cancels when `copy_surface` fails.
+- There's no GPU ("Failed to initialize Metal or OpenGLES contexts!"), so CoreAnimation renders with
+  its software renderer.
+- tvOS then copies each finished frame into the display's page surface through the hardware
+  scaler: `CA::ScalerUtil::get_io_service()` looks for `AppleM2ScalerCSCDriver` and drives it
+  through IOSurfaceAccelerator.
+- Without that service, `copy_surface` doesn't even try, and the frame is dropped.
+
+Two changes in libtvpi, for backboardd:
+- **The copy is done by the CPU.** `CA::WindowServer::IOSurface::copy_iosurface` is a virtual
+  function. Its vtable entry, slot 0xb8 of `CA::WindowServer::IOSurface`, is replaced with a
+  function that locks both IOSurfaces and copies the rows, scaling to the nearest pixel if the
+  sizes differ. The entry is checked against the 23L243 address before it's touched.
+- **CoreAnimation is told a scaler exists.** `get_io_service()` keeps its result in two statics: a
+  `dispatch_once` token and `scaler_service`. Both are filled in before CoreAnimation looks, with
+  the framebuffer's service port, so `copy_surface` calls `copy_iosurface`.
+
+The display is announced as 1920x1080 (`/chosen/display-size`), the size tvOS renders its
+interface at. MiniIOMobileFramebuffer scales each swap to the real 1280x720 framebuffer.
+
+The first frame on the Pi's framebuffer is tvOS's boot logo:
+
+![tvOS boot logo on QEMU raspi4b](tvos-bootlogo.png)

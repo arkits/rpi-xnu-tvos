@@ -1,0 +1,19 @@
+#!/bin/bash
+# Boot the tvOS SD image (build/sd/tvos.img) on QEMU raspi4b; serial log and a screenshot in build/qemu/.
+# usage: boot-tvos.sh [marker] [timeout_s]      env: BOOTARGS (extra), NOLOADER=1 (reuse loader.img)
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+IMG=$RPX_ROOT/build/sd/tvos.img
+# never let two writers at the same HFS volume: another QEMU, or macOS
+if pgrep -f "qemu-system-aarch64.*$IMG" >/dev/null; then echo "a QEMU is already running on $IMG"; exit 1; fi
+attached() { [[ "$(hdiutil info)" == *"$IMG"* ]]; }
+if [[ "$(mount)" == *"$RPX_ROOT/build/sd/root"* ]]; then diskutil unmount "$RPX_ROOT/build/sd/root" >/dev/null; fi
+for i in 1 2 3 4 5; do attached || break; hdiutil detach "$(cat "$RPX_ROOT/build/sd/disk.dev")" >/dev/null 2>&1 || sleep 2; done
+if attached; then echo "tvos.img is still attached to macOS"; exit 1; fi
+if [ -z "${NOLOADER:-}" ]; then
+  [ -f "$RPX_ROOT/build/sd/empty-root.img" ] || mkfile -n 4k "$RPX_ROOT/build/sd/empty-root.img"
+  make -C "$XOP/loader" TEST_ENTROPY=1 ROOT_IMAGE="$RPX_ROOT/build/sd/empty-root.img" ROOTDEV=sd0 IDENTITY="$RPX_ROOT/build/identity/identity.h" \
+    BOOTARGS="launchd_unsecure_cache=1 ${BOOTARGS:-}" SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all \
+    > "$RPX_ROOT/build-loader.log" 2>&1 || { tail -5 "$RPX_ROOT/build-loader.log"; exit 1; }
+fi
+QEMU_EXTRA="-drive if=sd,format=raw,file=$IMG ${QEMU_EXTRA:-}" "$RPX_ROOT/scripts/qemu-run.sh" "${1:-NEVER-MATCH}" "${2:-600}"

@@ -1,0 +1,51 @@
+#!/bin/bash
+# Add what a first boot of tvOS needs to the mounted SD root (build/sd/root) and write
+# build/sd/owners-extra.txt, the ownership of the files added here, for tools/hfs-chown.py.
+#
+# What and why (after HakiOS' Darwin 26 notes, Documentation/darwin26-boot.md):
+#  - /private/var/keybags/persona.kb: usermanagerd aborts without a persona manifest, and runningboardd,
+#    backboardd and the shell wait on it. An empty version-1 manifest makes it create the defaults.
+#  - com.apple.migration.plist naming this build: otherwise DataMigrator runs as after an update.
+#  - Watchdog scales: under QEMU's TCG every app misses FrontBoard's launch watchdog (10 s).
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+R=${1:-$RPX_ROOT/build/sd/root}
+OUT=$RPX_ROOT/build/sd/owners-extra.txt
+[ -f "$R/System/Library/CoreServices/SystemVersion.plist" ] || { echo "no tvOS root at $R"; exit 1; }
+: > "$OUT"
+own() { printf '%s %s ./%s\n' "$1" "$2" "$3" >> "$OUT"; }
+
+BUILD=$(plutil -extract ProductBuildVersion raw "$R/System/Library/CoreServices/SystemVersion.plist")
+P=private/var/mobile/Library/Preferences
+mkdir -p "$R/$P" "$R/private/var/keybags"
+own 0 0 private/var/keybags; chmod 700 "$R/private/var/keybags"
+
+python3 - "$R" "$BUILD" <<'PY'
+import plistlib, sys, os
+root, build = sys.argv[1], sys.argv[2]
+P = os.path.join(root, 'private/var/mobile/Library/Preferences')
+def put(path, d):
+    with open(path, 'wb') as f:
+        plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+put(os.path.join(root, 'private/var/keybags/persona.kb'),
+    {'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1, 'UserPersonaDictionary': {}})
+put(os.path.join(P, 'com.apple.migration.plist'),
+    {'LastSystemVersion': build, 'DMLastMigrationResults': {'success': True, 'buildVersion': build}})
+watchdogs = {'FBDisableWatchdog': True, 'BKNoWatchdogs': True, 'FBLaunchWatchdogScale': 20,
+             'FBLaunchWatchdogExtensionScale': 20, 'FBLaunchWatchdogResumeScale': 20}
+for domain in ('com.apple.frontboard', 'com.apple.springboard', 'com.apple.backboardd', 'com.apple.PineBoard'):
+    put(os.path.join(P, domain + '.plist'), watchdogs)
+put(os.path.join(P, 'com.apple.coremedia.plist'), {'wirelessdisplay_max_count': 0})
+print('prepare-tvos-root: build', build)
+PY
+chmod 600 "$R/private/var/keybags/persona.kb"; own 0 0 private/var/keybags/persona.kb
+for f in com.apple.migration com.apple.frontboard com.apple.springboard com.apple.backboardd com.apple.PineBoard com.apple.coremedia; do
+  own 501 501 "$P/$f.plist"
+done
+# libtvpi.dylib: our fixes inside Apple's daemons (userland/libtvpi; the kernel inserts it, kern.exec_inject)
+"$RPX_ROOT/userland/libtvpi/build.sh" "$RPX_ROOT/build/userland/libtvpi.dylib" >/dev/null
+mkdir -p "$R/usr/local/lib"; cp "$RPX_ROOT/build/userland/libtvpi.dylib" "$R/usr/local/lib/"
+own 0 0 usr/local/lib/libtvpi.dylib
+# Files macOS leaves on a volume it mounted
+rm -rf "$R/.fseventsd" "$R/.Spotlight-V100" "$R/.Trashes" 2>/dev/null || true
+echo "extra ownership: $(wc -l < "$OUT") entries in $OUT"
