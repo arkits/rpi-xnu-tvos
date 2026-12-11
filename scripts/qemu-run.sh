@@ -8,7 +8,7 @@ MARK=${1:-"darwin#"}; TMO=${2:-240}; IMG=${3:-$XOP/loader/build/loader.img}
 O=$RPX_ROOT/build/qemu; mkdir -p "$O"; rm -f "$O"/{serial.log,screen.*,m.sock,serial.sock}
 SOCK=$O/m.sock
 $QEMU -M raspi4b -kernel "$IMG" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" \
-  -display none -chardev socket,id=ser0,path="$O/serial.sock",server=on,wait=off,logfile="$O/serial.log" \
+  -display ${QEMU_DISPLAY:-none} -chardev socket,id=ser0,path="$O/serial.sock",server=on,wait=off,logfile="$O/serial.log" \
   -serial chardev:ser0 -monitor unix:"$SOCK",server,nowait ${QEMU_EXTRA:-} \
   < /dev/null > "$O/qemu.out" 2>&1 &
 QPID=$!

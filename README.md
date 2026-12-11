@@ -93,6 +93,8 @@ scripts/make-tvos-sd.sh                                      # build/sd/tvos.img
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
 scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
 scripts/tv-key.sh right select menu                          # keys for the running tvOS (serial port)
+QEMU_DISPLAY=cocoa scripts/boot-tvos.sh NEVER-MATCH 14400    # interactive: a QEMU window, up to 4 h
+scripts/tv-remote.py                                         # ...and type keys into it from a terminal
                                                              # (SETUP=1: run Setup instead of skipping it)
 ```
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.
