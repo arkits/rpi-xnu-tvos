@@ -46,8 +46,8 @@ tools/hfs-chown.py              rewrite file owners inside an HFS+ image offline
 tools/trim-jobs.py              drop launchd jobs for hardware we don't have
 tools/mkidentity-tv.py          device identity for the loader, from the IPSW DeviceTree
 docs/TVOS-BRINGUP.md            tvOS bring-up notebook: every blocker and its fix
-src/xnu-on-pi/      upstream superproject (branch rpi4-tvos holds our loader changes);
-                    its xnu submodule is on branch rpi4-tvos too
+src/xnu-on-pi/      superproject, arkits/xnu-on-pi branch rpi4-tvos (our loader changes);
+                    its xnu submodule is arkits/xnu branch rpi4-tvos
 src/twilight-xnu/   reference: tvOS on Mi Box (read-only)
 deps/               KDK 26.5, Swift snapshot toolchain, tvOS IPSW (not in git; Apple
                     binaries stay local and are not redistributed)
@@ -61,7 +61,12 @@ deps/               KDK 26.5, Swift snapshot toolchain, tvOS IPSW (not in git; A
 - `deps/swift-toolchain`: swift.org `DEVELOPMENT-SNAPSHOT-2026-08-30-a`, unpacked from its
   notarized package. Needed for the Embedded Swift loader.
 - `src/xnu-on-pi` cloned with submodules and **full history** (the source-lock check verifies
-  tag ancestry).
+  tag ancestry). The loader and kernel changes are on branch `rpi4-tvos` of the forks
+  [arkits/xnu-on-pi](https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos) and
+  [arkits/xnu](https://github.com/arkits/xnu/tree/rpi4-tvos):
+  ```sh
+  git clone -b rpi4-tvos --recurse-submodules https://github.com/arkits/xnu-on-pi.git src/xnu-on-pi
+  ```
 
 ## Build and run
 ```sh
