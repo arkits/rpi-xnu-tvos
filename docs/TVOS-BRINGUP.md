@@ -364,3 +364,13 @@ One boot panicked with `Ticket spinlock[...] timeout after 7847375 ticks; cticke
 waiting vCPU had simply not run for longer than `TLockTimeOut`, which is half of `LockTimeOut`, about 55 ms at
 the 54 MHz timebase. QEMU's vCPUs are host threads, and macOS can deschedule one for that long. `boot-tvos.sh`
 now passes `slto_us=1000000 tlto_us=1000000`, which gives spinlocks 1 s. Real hardware would not need this.
+
+## 16. lsd and personas
+
+lsd used to abort once each boot, and launchd started it again: `-[__NSSetM addObject:]: object cannot be
+nil`, raised in a block of `-[_LSPersonaDatabase updatePersonasInDatabase]`. For each app record it collects
+the associated personas. When there are none, it makes a default `_LSPersonaWithAttributes` and adds that
+persona's unique string to a set. The string is nil, because the kernel has no personas (section 9). libtvpi is
+now injected into lsd too (`EXEC_INJECT_DEFAULT` ends in `lsd`) and replaces the method with one that does
+nothing. With no personas, there is nothing for it to record. Checked: lsd runs the whole boot as one process
+("persona update skipped (no personas)"), and there is no `userabort`.

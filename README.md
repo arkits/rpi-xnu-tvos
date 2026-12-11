@@ -32,6 +32,7 @@ for the research, the findings and the phased plan.
 
     ![tvOS Settings on QEMU raspi4b](docs/tvos-settings.png)
   - Setup is skipped (`ForceNoBuddy`); with keys it could now be run (`SETUP=1`), but that is untested.
+  - No daemon crashes during boot anymore: lsd's nil-persona abort is patched in libtvpi.
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
 

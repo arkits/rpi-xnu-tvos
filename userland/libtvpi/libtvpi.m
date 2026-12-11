@@ -580,6 +580,31 @@ container_manager_fixes(void)
 	return replace_class_method("MCMUserIdentityCache", "personasAreSupported", (IMP)no);
 }
 
+/* ---- lsd ------------------------------------------------------------------------------------------- */
+
+/*
+ * -[_LSPersonaDatabase updatePersonasInDatabase]: for an app with no associated personas it makes a default
+ * one, whose unique string is nil here (the kernel has no personas: containermanagerd is told so above), and
+ * adds that nil to an NSMutableSet: lsd aborts ("-[__NSSetM addObject:]: object cannot be nil") and launchd
+ * starts it again. With no personas there is nothing to record: the update is skipped.
+ */
+static void *
+no_persona_update(__unused id self, __unused SEL selector)
+{
+	static int said;
+
+	if (!said++) {
+		fprintf(stderr, "libtvpi: lsd: persona update skipped (no personas)\n");
+	}
+	return NULL;
+}
+
+static int
+lsd_fixes(void)
+{
+	return replace_instance_method("_LSPersonaDatabase", "updatePersonasInDatabase", (IMP)no_persona_update);
+}
+
 /* ---- PineBoard ---------------------------------------------------------------------------------- */
 
 static int display_state_calls;
@@ -665,5 +690,7 @@ libtvpi_init(void)
 		apply_fixes(container_manager_fixes);
 	} else if (strcmp(name, "PineBoard") == 0) {
 		apply_fixes(pineboard_fixes);
+	} else if (strcmp(name, "lsd") == 0) {
+		apply_fixes(lsd_fixes);
 	}
 }
