@@ -53,6 +53,29 @@ twilight and HakiOS show which pieces Apple's GUI userland needs from a foreign 
 6. **The host toolchain works without a full Apple-internal environment.** See §4. The KDK comes
    from Apple's signed package via the dortania mirror (checksum and Apple signature verified).
 
+### Verified against the tvOS 26.4 (23L243) AppleTV5,3 IPSW (2026-12-11)
+- System volume: `043-00671-281.dmg.aea`, decrypted with `ipsw fw aea` (key from Apple's public
+  key service). 8.6 GB APFS, 7.5 GB used. Mounts natively on macOS. No cryptexes; the shared cache
+  is on the system volume.
+- `dyld_shared_cache_arm64`: plain arm64, 46 subcaches, 2389 images, 2 GB shared region at
+  0x180000000.
+- Every binary checked is `MH_MAGIC_64 ARM64 ALL` (no arm64e) with minos tvOS 26.4.
+- **No ARMv8.1+ instructions** (LSE atomics, RDM, dot-product, LDAPR, PAC) in dyld, launchd,
+  backboardd, libsystem_platform/pthread, libobjc, CoreFoundation, QuartzCore or libswiftCore:
+  0 hits in about 2.3M instructions. The scanner was validated against a host arm64e binary.
+- **Code-signature page size is 4 KiB**: launchd is 569,936 bytes with 133 code hashes. The userland
+  targets a 4K-page kernel, the same as ours. Segments are 16K-aligned, which a 4K kernel also
+  accepts.
+- System binaries are **ad-hoc signed** (platform trust comes from the trust cache), so a
+  `CONFIG_NO_AMFI` kernel needs no Apple certificate chain. Entitlements are embedded and readable.
+- Present: `/Applications/PineBoard.app`, `/usr/libexec/backboardd`, `/sbin/launchd`, 384
+  LaunchDaemons including `com.apple.Pineboard`, `backboardd`, `runningboardd`, `lsd`, `notifyd`,
+  `cfprefsd`, `logd` and `mobilegestalt`.
+- **New constraint:** the shared cache is about 2.4 GB on disk and QEMU raspi4b has 2 GiB of RAM, of
+  which XNU currently uses about 0.9 GiB. The cache can't sit on a RAM disk, so a **block-device
+  driver (EMMC2/SDHCI) moves to the start of Phase 2**, letting dyld page the cache in from the SD
+  image on demand.
+
 ## 3. Phases
 
 ### Phase 0: environment (done)
@@ -64,9 +87,13 @@ twilight and HakiOS show which pieces Apple's GUI userland needs from a foreign 
 - [x] Build BCM2711 XNU with the Xcode 27.2 toolchain (fixes in §4).
 - [x] The loader embeds the kernel and an HFS+ root. XNU starts all 4 CPUs, GIC, PL011, IOKit,
   BSD and MACF.
-- [ ] Build the source-built Darwin runtime and zsh console root, then boot to a `darwin#` prompt.
+- [x] Build the source-built Darwin runtime and zsh console root, then boot to a `darwin#` prompt:
+  `support/console-test.py --no-sockets` prints `console gate PASS`.
 
 ### Phase 2: tvOS userland foundation (headless)
+0. SDHCI/EMMC2 block driver (IOBlockStorageDevice) so XNU can mount a large HFS+ volume from
+   QEMU's `-drive if=sd`; the same controller is used on the real Pi 4. Also extend XNU's usable
+   RAM past the VideoCore carve-out (currently only the first bank, about 0.9 GiB).
 1. Unpack the AppleTV5,3 tvOS 26.4 IPSW. Extract the system volume (APFS) with `apfs-fuse` or
    `ipsw`. Check the shared cache: page alignment, architecture (`arm64` vs `arm64e`) and
    instruction-set level (scan for LSE/v8.1+ opcodes).
