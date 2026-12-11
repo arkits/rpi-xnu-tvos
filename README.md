@@ -35,8 +35,12 @@ for the research, the findings and the phased plan.
   - No daemon crashes during boot anymore: lsd's nil-persona abort is patched in libtvpi.
   - **Performance.** The idle Home screen used all four CPUs on daemons with nothing to do (iMessage, Siri,
     HomeKit, and a Bluetooth audio plugin looking up a missing service 220 times a second); now about 45%. Boot to
-    the Home screen app is about 190 s (was 240 s). Navigation is still 2-3 frames a second, bound by CoreAnimation's
-    software renderer under emulation: see docs/TVOS-BRINGUP.md, section 17.
+    the Home screen app is about 190 s (was 240 s) under QEMU's instruction translation (TCG), where navigation is
+    2-3 frames a second (docs/TVOS-BRINGUP.md, section 17).
+  - **60 frames a second with HVF.** `HVF=1` runs the guest's processors on the Mac's own cores
+    (Hypervisor.framework), with a QEMU built by `scripts/build-qemu.sh` whose SD controller offers DMA: the Home
+    screen app is up 94 s after QEMU starts, moving the focus runs at 57-60 frames a second, and a key reaches the
+    screen in about 175 ms (section 18).
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
 
@@ -97,10 +101,12 @@ scripts/make-tvos-sd.sh                                      # build/sd/tvos.img
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
 scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
 scripts/tv-key.sh right select menu                          # keys for the running tvOS (serial port)
-QEMU_EXTRA="-vnc 127.0.0.1:0,password=on" scripts/boot-tvos.sh NEVER-MATCH 14400 &   # interactive, up to 4 h
+scripts/build-qemu.sh                                        # QEMU with SD DMA (deps/qemu-src/build)
+HVF=1 QEMU_EXTRA="-vnc 127.0.0.1:0,password=on" scripts/boot-tvos.sh NEVER-MATCH 14400 &   # interactive, 60 fps
 printf 'set_password vnc tvos\n' | nc -U build/qemu/m.sock      # then: open vnc://:tvos@127.0.0.1:5900
 scripts/tv-remote.py                                         # type keys into it from a terminal
                                                              # (SETUP=1: run Setup instead of skipping it)
 ```
+`HVF=1` needs an Apple silicon Mac; without it QEMU translates instructions (slow, but it works anywhere).
 Use VNC, not `QEMU_DISPLAY=cocoa`: a QEMU with a window stalled early in boot at 0% CPU (likely macOS throttling it, App Nap).
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.

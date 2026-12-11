@@ -415,3 +415,48 @@ which is what makes that hard.
 Two smaller fixes from the same work: `update-tvos-sd.sh` and `mount-tvos.sh` refuse to run while a QEMU has the
 image open (macOS and the guest would both write the volume), and the escape-sequence wait in libtvpi was measured
 not to matter (single-byte keys are as slow).
+
+## 18. HVF: 60 frames a second
+
+Instead of QEMU translating every instruction (TCG), `HVF=1 scripts/boot-tvos.sh` runs the guest's processors
+on the Mac's own cores through Hypervisor.framework. raspi4b's Cortex-A72s are given without EL3 and EL2
+(`-global cortex-a72-arm-cpu.has_el3=off -global cortex-a72-arm-cpu.has_el2=off`), which HVF refuses, and the
+kernel needed three changes:
+
+- **PAN.** The M3's cores implement Privileged Access Never, which a Cortex-A72 does not have, so under TCG it never
+  mattered that XNU leaves SCTLR_EL1.SPAN clear. Under HVF every exception into the kernel set PSTATE.PAN, and the
+  first `copyin` faulted with a permission fault (ESR 0x9600000f in `_bcopyin`) that the kernel then took again,
+  forever, with the processor fully busy. On BCM2711 `SCTLR_OTHER` now includes `SCTLR_PAN_UNCHANGED`
+  (`osfmk/arm64/proc_reg.h`).
+- **A fault-loop detector.** `handle_abort` (`osfmk/arm64/sleh.c`) counts the same fault (pc, far, esr) taken again
+  and again and, at the 1000th, prints it once with an `AT S1E1R` translation of the address. That is how the PAN
+  loop above was found; it costs nothing otherwise.
+- **SD with DMA.** The SD driver (`bsd/dev/arm/bcm_sdhci.c`) moved every 4 bytes through the data register. Under
+  TCG an access to a device is cheap. Under HVF each one leaves the guest, and reading the system from the card
+  took minutes: PineBoard came up about 6 minutes after QEMU started. QEMU's model of the controller can do
+  SDMA and ADMA2 but raspi4b's capabilities register says it can't, so `patches/qemu-raspi-sdhci-dma.patch` adds the
+  two bits and `scripts/build-qemu.sh` builds QEMU 11.1.4 with it (`--disable-pvg`: apple-gfx doesn't build with the
+  macOS 27 SDK). `scripts/env.sh` uses that QEMU when it exists. The driver now uses ADMA2 when the capabilities
+  offer it: one command for up to 2 MiB, a descriptor for each physically contiguous piece of the buffer, and cache
+  cleaning around it. `sd_dma=0` keeps programmed I/O. The addresses given to the controller are physical, right for
+  QEMU; a real Pi 4's EMMC2 hasn't been tried.
+
+Measured on an M3 Pro, with the Home screen and the focus moved left and right every 250 ms (the kernel's `fps:` lines
+and `tools/key-latency.py`):
+
+| | TCG | HVF, SD by PIO | HVF, SD by ADMA2 |
+|---|---|---|---|
+| QEMU start to the Home screen app | 184-197 s | about 6 min | 94 s |
+| frames a second, focus moving | 2-3 | 30-32 | 57-60 |
+| the kernel's part of a frame | 15-23 ms | 0.7-0.9 ms | 0.5-0.6 ms |
+| key to first change on screen (median) | about 400 ms | 243 ms | 175 ms |
+
+With ADMA2, 95 frames in 100 follow the one before within 21 ms. The rest are hitches of 50-90 ms, several a minute.
+The jump from 30 to 60 frames a second came from the SD change alone: programmed I/O kept processors busy in the
+driver while the window server was drawing, and a frame that missed a refresh waited for the next one.
+`tools/key-latency.py` includes a screendump of up to tens of milliseconds, so the latency in the table is an upper
+bound.
+
+HVF is a way to develop quickly on a Mac, and these numbers are the Mac's cores. A real Pi 4 (Cortex-A72s at 1.5 GHz,
+everything drawn by the processor, no GPU driver here) hasn't been measured.
+

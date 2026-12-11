@@ -5,14 +5,19 @@ usage: key-latency.py [KEY ...]   default: right left right left right left
 Needs QEMU from scripts/boot-tvos.sh (build/qemu/serial.sock and m.sock) on the Home screen.
 Times are host wall-clock from the key's bytes leaving to the first screendump that differs from before.
 """
-import os, socket, sys, time, hashlib
+import os, socket, sys, time, hashlib, functools
+print = functools.partial(print, flush=True)
 
 Q = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'qemu')
 KEYS = {'up': b'\x1b[A', 'down': b'\x1b[B', 'right': b'\x1b[C', 'left': b'\x1b[D', 'select': b'\r', 'menu': b'\x1b', 'd': b'd', 'a': b'a'}
 
 def monitor(cmd):
-    s = socket.socket(socket.AF_UNIX); s.connect(os.path.join(Q, 'm.sock'))
-    s.recv(4096); s.sendall(cmd.encode() + b'\n')
+    s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(os.path.join(Q, 'm.sock'))
+    try:
+        s.recv(4096)                    # the monitor's greeting
+    except socket.timeout:
+        pass
+    s.sendall(cmd.encode() + b'\n')
     time.sleep(0.05); s.close()
 
 def screen():

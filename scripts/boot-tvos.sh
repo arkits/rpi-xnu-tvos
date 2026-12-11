@@ -18,4 +18,7 @@ if [ -z "${NOLOADER:-}" ]; then
     BOOTARGS="launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 ${BOOTARGS:-}" SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all \
     > "$RPX_ROOT/build-loader.log" 2>&1 || { tail -5 "$RPX_ROOT/build-loader.log"; exit 1; }
 fi
+# HVF=1: the guest's processors run on the Mac's own cores (Hypervisor.framework) instead of QEMU's instruction
+# translation. HVF refuses a processor with EL3 or EL2, so the Cortex-A72s of raspi4b go without them.
+[ "${HVF:-0}" = 1 ] && QEMU_EXTRA="-accel hvf -global cortex-a72-arm-cpu.has_el3=off -global cortex-a72-arm-cpu.has_el2=off ${QEMU_EXTRA:-}"
 QEMU_EXTRA="-drive if=sd,format=raw,file=$IMG ${QEMU_EXTRA:-}" "$RPX_ROOT/scripts/qemu-run.sh" "${1:-NEVER-MATCH}" "${2:-600}"

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Build QEMU 11.1.4 for aarch64 with patches/qemu-raspi-sdhci-dma.patch: raspi4b's SD controllers advertise
+# SDMA and ADMA2, so the kernel's driver (bsd/dev/arm/bcm_sdhci.c) moves a request with one command instead of
+# one register access per 4 bytes -- the difference between minutes and seconds of disk reading under HVF.
+# The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
+set -eu
+source "$(dirname "$0")/env.sh"
+V=11.1.4; D=$RPX_ROOT/deps/qemu-src
+mkdir -p "$D"
+[ -f "$D/qemu-$V.tar.xz" ] || curl -fL -o "$D/qemu-$V.tar.xz" "https://download.qemu.org/qemu-$V.tar.xz"
+if [ ! -d "$D/qemu-$V" ]; then
+  tar -xJf "$D/qemu-$V.tar.xz" -C "$D"
+fi
+if ! grep -q rpi-xnu "$D/qemu-$V/hw/arm/bcm2835_peripherals.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-raspi-sdhci-dma.patch"
+fi
+mkdir -p "$D/build"; cd "$D/build"
+# --disable-pvg: apple-gfx does not build with the macOS 27 SDK (PGTask_t is obsoleted), and raspi4b has no use for it
+[ -f build.ninja ] || ../qemu-$V/configure --target-list=aarch64-softmmu --enable-hvf --disable-docs --disable-werror --disable-pvg
+ninja qemu-system-aarch64
+codesign -d --entitlements - qemu-system-aarch64 2>&1 | grep -q com.apple.security.hypervisor || echo "warning: no hypervisor entitlement: HVF=1 will fail"
+echo "built $D/build/qemu-system-aarch64"

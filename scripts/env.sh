@@ -7,5 +7,12 @@ export AVAILABILITY_PL_OVERRIDE="$XOP/AvailabilityVersions/dst/usr/local/libexec
 export USER_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 export LLD=/opt/homebrew/opt/lld/bin/ld.lld
 export OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
-export QEMU=qemu-system-aarch64
+# QEMU: the one scripts/build-qemu.sh builds (its SD controller offers DMA) if it is there, else Homebrew's.
+if [ -z "${QEMU:-}" ]; then
+  if [ -x "$RPX_ROOT/deps/qemu-src/build/qemu-system-aarch64" ]; then
+    export QEMU="$RPX_ROOT/deps/qemu-src/build/qemu-system-aarch64"
+  else
+    export QEMU=qemu-system-aarch64
+  fi
+fi
 export SWIFTC="$RPX_ROOT/deps/swift-toolchain/usr/bin/swiftc"
