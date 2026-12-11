@@ -460,3 +460,72 @@ bound.
 HVF is a way to develop quickly on a Mac, and these numbers are the Mac's cores. A real Pi 4 (Cortex-A72s at 1.5 GHz,
 everything drawn by the processor, no GPU driver here) hasn't been measured.
 
+## 19. Networking
+
+QEMU's raspi4b has no network card: it doesn't model the Pi 4's GENET Ethernet, and the one USB controller it
+has is DWC2. `patches/qemu-raspi.patch` adds a virtio-mmio slot (virtio 1.0) where GENET would be, at
+0xFD580000. With `-netdev user,id=n0 -device virtio-net-device,netdev=n0`, a virtio-net card sits in that slot.
+The slot has no interrupt; wiring one to the GIC from the machine's init hit an empty GPIO list, so the driver polls.
+
+- **Kernel: `bsd/dev/arm/tvpi_vnet.c`.** At `bsd_init`, after the Ethernet family, the driver finds the device,
+  negotiates `VERSION_1` and `MAC`, and sets up a 64-entry receive queue and transmit queue in static kernel memory.
+  It attaches `en0` with the BSD interface KPI (legacy output model, like `feth`). A kernel thread looks at both
+  rings every millisecond (`vnet_poll_us`). A second after boot the driver gives en0 QEMU user networking's address
+  (10.0.2.15/24) and a default route through 10.0.2.2: `SIOCAIFADDR` and an `RTM_ADD` on a routing socket from inside
+  the kernel. `vnet=0` disables it. On a real Pi it must stay off, because 0xFD580000 is GENET's registers there.
+- **configd: libtvpi.** configd's interface namer only knows interfaces from IOKit's `IONetworkInterface`, which
+  this kernel doesn't have. So IPConfiguration never manages en0, IPMonitor never makes it primary, and
+  mDNSResponder has no DNS server. libtvpi is now injected into configd as well (`EXEC_INJECT_DEFAULT`). Inside
+  configd it waits for en0's address, then writes a service for it into the dynamic store, as IPConfiguration would:
+  `Setup:` and `State:/Network/Service/<id>/IPv4` and `/DNS` (QEMU's DNS server, 10.0.2.3), plus the service order.
+  IPMonitor does the rest.
+
+With a packet capture (`-object filter-dump,...`) the guest's traffic, a minute after the Home screen, was:
+- ARP for the gateway and the DNS server;
+- DNS for `time.apple.com`, then NTP with Apple's time servers;
+- DNS for iCloud, OCSP and software-update hosts, then about 250 HTTPS connections.
+
+Left over:
+- tvOS starts checking for (and may download) a software update as soon as it's online.
+- Nothing in Settings shows en0 yet, because Settings asks the same IOKit-based interface list.
+
+## 20. Setup with keys
+
+`SETUP=1` brings up TVSetup, which reaches its first step, `SATVHelloStep`, and presents `SATVHelloViewController`.
+The screen stays black: two frames in a minute. TVSetup starts the factory remote pairing (`SATVRemotePairingController`,
+over Bluetooth, which has no device here) and doesn't react to keys from the serial port, which backboardd does
+receive. TVSetup has code for pairing a Bluetooth keyboard and a proximity-paired remote, so getting past Hello means
+making TVSetup believe a remote is paired, or skipping the step. Not done. `ForceNoBuddy` (section 14) stays the default.
+
+## 21. The remaining pauses
+
+With HVF and SD by ADMA2, moving the focus continuously for 60 s averaged 57.4 frames a second, but 12 frames took
+over 34 ms (the longest 82 ms), spread over 7 of the 60 seconds. This was measured without stack sampling and with
+networking on. The pauses line up with HeadBoard creating new surfaces: Top Shelf pictures, 1920x1080 and 400x240,
+decoded and handed to the window server as the focus reaches a new app. They also line up with daemons starting
+(fairplayd, memorystatus demotions). The kernel's part of a frame stays under 1 ms, and the network thread doesn't
+show up. These pauses are the apps' own work on four virtual processors; finding where it waits is the next step,
+with `ustacks=HeadBoard` around one.
+
+## 22. A real Raspberry Pi 4 (untested)
+
+`scripts/make-pi4-usb.sh /Volumes/NAME` fills a FAT32 (MBR) USB stick or SD card for a real Pi 4:
+- the Pi firmware (`start4.elf`, `fixup4.dat`, the Pi 4 device tree and `disable-bt`, pinned to firmware revision
+  2768f61);
+- a `config.txt`: 64-bit, the loader at 0x80000, the device tree at 256 MiB, PL011 on GPIO 14/15, 720p on HDMI;
+- two loaders:
+  - **`loader-console.img`** (the default): XNU with the shell root in RAM. The root is 12 MiB, not 16, because the
+    loader and its payload must end below the kernel at 32 MiB and the kernel is 17 MiB.
+  - **`loader-tvos.img`**: XNU with tvOS's root on an SD card in the Pi's slot. The card holds `build/sd/tvos.img`.
+    It has no FAT partition, so the Pi still boots from the USB drive. The kernel reads the card through EMMC2
+    (`sdhci=0xfe340000`, `sd_dma=0`).
+
+Both loaders use the real RNG200 (`TEST_ENTROPY=0`), `-v` for the kernel log on HDMI, and `vnet=0`. The SD driver no
+longer gives up when card-detect says there's no card: a real Pi 4's EMMC2 has no card-detect line (`broken-cd` in
+Linux's device tree). The console build boots to its shell in QEMU with the same boot-args and the kernel log on the
+framebuffer. Nothing has run on hardware yet. Firmware entry at EL2, the spin-table CPU start (0xd8), the GIC-400 and
+the PL011 behave as in QEMU, but these are the parts to watch:
+- the firmware's device-tree placement and memory banks;
+- EMMC2's clock;
+- the UART clock left by the firmware.
+

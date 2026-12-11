@@ -1,0 +1,52 @@
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -21,7 +21,7 @@
+ #define BCM2835_VC_PERI_BASE 0x7e000000
+ 
+ /* Capabilities for SD controller: no DMA, high-speed, default clocks etc. */
+-#define BCM2835_SDHC_CAPAREG 0x52134b4
++#define BCM2835_SDHC_CAPAREG (0x52134b4 | (1 << 22) | (1 << 19)) /* rpi-xnu: + SDMA, ADMA2 */
+ 
+ /*
+  * According to Linux driver & DTS, dma channels 0--10 have separate IRQ,
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -19,7 +19,7 @@
+ #define BCM2838_VC_PERI_LOW_BASE 0x7c000000
+ 
+ /* Capabilities for SD controller: no DMA, high-speed, default clocks etc. */
+-#define BCM2835_SDHC_CAPAREG 0x52134b4
++#define BCM2835_SDHC_CAPAREG (0x52134b4 | (1 << 22) | (1 << 19)) /* rpi-xnu: + SDMA, ADMA2 */
+ 
+ static void bcm2838_peripherals_init(Object *obj)
+ {
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -22,6 +22,7 @@
+ #include "hw/arm/boot.h"
+ #include "qom/object.h"
+ #include "hw/arm/bcm2838.h"
++#include "hw/core/sysbus.h"
+ #include <libfdt.h>
+ 
+ #define TYPE_RASPI4B_MACHINE MACHINE_TYPE_NAME("raspi4b")
+@@ -104,6 +105,19 @@
+                             board_soc_type(mc->board_rev));
+ 
+     raspi_base_machine_init(machine, &soc->parent_obj);
++
++    /*
++     * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
++     * which QEMU does not model. -device virtio-net-device plugs into it. No interrupt: the kernel's
++     * driver (bsd/dev/arm/tvpi_vnet.c) polls.
++     */
++    {
++        DeviceState *vmmio = qdev_new("virtio-mmio");
++
++        qdev_prop_set_bit(vmmio, "force-legacy", false);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(vmmio), &error_fatal);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(vmmio), 0, 0xfd580000, 10);
++    }
+ }
+ 
+ static void raspi4b_machine_class_init(ObjectClass *oc, const void *data)

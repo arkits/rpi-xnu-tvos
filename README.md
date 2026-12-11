@@ -41,6 +41,11 @@ for the research, the findings and the phased plan.
     (Hypervisor.framework), with a QEMU built by `scripts/build-qemu.sh` whose SD controller offers DMA: the Home
     screen app is up 94 s after QEMU starts, moving the focus runs at 57-60 frames a second, and a key reaches the
     screen in about 175 ms (section 18).
+  - **Networking** under QEMU: a virtio-net card in a slot the patched QEMU adds, `en0` in the kernel
+    (`bsd/dev/arm/tvpi_vnet.c`), and configd told about it, so DNS, NTP and HTTPS to Apple work (section 19).
+  - **Real Pi 4 boot drive**: `scripts/make-pi4-usb.sh /Volumes/NAME` writes the firmware, a console loader and a
+    tvOS-from-SD loader onto a FAT32 stick. Untested on hardware (section 22).
+  - Setup (`SETUP=1`) stops at its black Hello screen waiting for a Bluetooth remote (section 20).
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
 
@@ -101,7 +106,8 @@ scripts/make-tvos-sd.sh                                      # build/sd/tvos.img
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
 scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
 scripts/tv-key.sh right select menu                          # keys for the running tvOS (serial port)
-scripts/build-qemu.sh                                        # QEMU with SD DMA (deps/qemu-src/build)
+scripts/build-qemu.sh                                        # QEMU with SD DMA and a virtio slot
+#   networking: add  -netdev user,id=n0 -device virtio-net-device,netdev=n0  to QEMU_EXTRA
 HVF=1 QEMU_EXTRA="-vnc 127.0.0.1:0,password=on" scripts/boot-tvos.sh NEVER-MATCH 14400 &   # interactive, 60 fps
 printf 'set_password vnc tvos\n' | nc -U build/qemu/m.sock      # then: open vnc://:tvos@127.0.0.1:5900
 scripts/tv-remote.py                                         # type keys into it from a terminal

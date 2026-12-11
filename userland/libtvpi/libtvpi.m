@@ -742,3 +742,111 @@ libtvpi_init(void)
 		apply_fixes(lsd_fixes);
 	}
 }
+
+/*
+ * configd: tell SystemConfiguration about en0.
+ *
+ * Under QEMU the kernel's virtio-net driver (bsd/dev/arm/tvpi_vnet.c) attaches en0 and gives it QEMU user
+ * networking's address, 10.0.2.15/24 with a default route through 10.0.2.2. configd never learns of it: its
+ * interface namer knows interfaces from IOKit's IONetworkInterface objects, which this kernel does not have, so
+ * IPConfiguration never manages en0, IPMonitor never makes it the primary service, and mDNSResponder has no DNS
+ * server. So, inside configd, a service for en0 is written into the dynamic store as IPConfiguration would write
+ * it -- its address, router and DNS server (QEMU's, 10.0.2.3) -- and IPMonitor does the rest.
+ */
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <net/if.h>
+#include <dispatch/dispatch.h>
+
+typedef const void *tvpi_SCDynamicStoreRef;
+static tvpi_SCDynamicStoreRef (*tvpi_SCDynamicStoreCreate)(CFAllocatorRef, CFStringRef, void *, void *);
+static Boolean (*tvpi_SCDynamicStoreSetMultiple)(tvpi_SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArrayRef);
+
+/* en0's IPv4 address and mask, if the kernel has given it one */
+static bool
+en0_address(char addr[INET_ADDRSTRLEN], char mask[INET_ADDRSTRLEN])
+{
+	struct ifaddrs *list, *i;
+	bool found = false;
+
+	if (getifaddrs(&list) != 0) {
+		return false;
+	}
+	for (i = list; i != NULL && !found; i = i->ifa_next) {
+		if (i->ifa_addr != NULL && i->ifa_addr->sa_family == AF_INET && strcmp(i->ifa_name, "en0") == 0) {
+			inet_ntop(AF_INET, &((struct sockaddr_in *)(void *)i->ifa_addr)->sin_addr, addr, INET_ADDRSTRLEN);
+			inet_ntop(AF_INET, &((struct sockaddr_in *)(void *)i->ifa_netmask)->sin_addr, mask, INET_ADDRSTRLEN);
+			found = true;
+		}
+	}
+	freeifaddrs(list);
+	return found;
+}
+
+static void
+configd_publish_en0(int tries_left)
+{
+	char addr[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
+
+	if (!en0_address(addr, mask)) {
+		if (tries_left > 0) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+				configd_publish_en0(tries_left - 1);
+			});
+		}
+		return;
+	}
+	/* QEMU user networking: the router is .2 and the DNS server .3 of the guest's /24 */
+	struct in_addr a;
+	inet_pton(AF_INET, addr, &a);
+	uint32_t net = ntohl(a.s_addr) & 0xffffff00u;
+	struct in_addr r = { htonl(net | 2) }, d = { htonl(net | 3) };
+	char router[INET_ADDRSTRLEN], dns[INET_ADDRSTRLEN];
+	inet_ntop(AF_INET, &r, router, sizeof(router));
+	inet_ntop(AF_INET, &d, dns, sizeof(dns));
+
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_NOW);
+	tvpi_SCDynamicStoreCreate = sc ? dlsym(sc, "SCDynamicStoreCreate") : NULL;
+	tvpi_SCDynamicStoreSetMultiple = sc ? dlsym(sc, "SCDynamicStoreSetMultiple") : NULL;
+	if (tvpi_SCDynamicStoreCreate == NULL || tvpi_SCDynamicStoreSetMultiple == NULL) {
+		fprintf(stderr, "libtvpi: configd: no SystemConfiguration\n");
+		return;
+	}
+	tvpi_SCDynamicStoreRef store = tvpi_SCDynamicStoreCreate(NULL, CFSTR("libtvpi"), NULL, NULL);
+	if (store == NULL) {
+		fprintf(stderr, "libtvpi: configd: no dynamic store\n");
+		return;
+	}
+	NSString *ip = @(addr), *sid = @"7C5A0B1E-7A9E-4B2E-9C11-0000000000E0";
+	NSDictionary *keys = @{
+		@"Setup:/Network/Global/IPv4": @{ @"ServiceOrder": @[sid] },
+		[NSString stringWithFormat:@"Setup:/Network/Service/%@", sid]: @{ @"UserDefinedName": @"Ethernet" },
+		[NSString stringWithFormat:@"Setup:/Network/Service/%@/Interface", sid]: @{
+			@"DeviceName": @"en0", @"Hardware": @"Ethernet", @"Type": @"Ethernet", @"UserDefinedName": @"Ethernet" },
+		[NSString stringWithFormat:@"Setup:/Network/Service/%@/IPv4", sid]: @{ @"ConfigMethod": @"Manual",
+			@"Addresses": @[ip], @"SubnetMasks": @[@(mask)], @"Router": @(router) },
+		[NSString stringWithFormat:@"Setup:/Network/Service/%@/DNS", sid]: @{ @"ServerAddresses": @[@(dns)] },
+		[NSString stringWithFormat:@"State:/Network/Service/%@/IPv4", sid]: @{
+			@"Addresses": @[ip], @"SubnetMasks": @[@(mask)], @"Router": @(router), @"InterfaceName": @"en0" },
+		[NSString stringWithFormat:@"State:/Network/Service/%@/DNS", sid]: @{ @"ServerAddresses": @[@(dns)] },
+		@"State:/Network/Interface/en0/Link": @{ @"Active": @YES },
+	};
+	Boolean ok = tvpi_SCDynamicStoreSetMultiple(store, (__bridge CFDictionaryRef)keys, NULL, NULL);
+	fprintf(stderr, "libtvpi: configd: en0 %s/%s, router %s, DNS %s: %s\n", addr, mask, router, dns,
+	    ok ? "published" : "refused");
+	CFRelease(store);
+}
+
+__attribute__((constructor))
+static void
+libtvpi_configd_init(void)
+{
+	if (strcmp(getprogname(), "configd") != 0) {
+		return;
+	}
+	/* after configd's plugins have started; the kernel configures en0 a second after it boots */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+		configd_publish_en0(30);
+	});
+}
