@@ -275,3 +275,45 @@ table (useful for MiniIOMobileFramebuffer):
 | 7 | `RelbufinfoNotifyFunc` |
 
 backboardd registers 5 and 6.
+
+## 13. Refreshes: what tvOS' window server expects from a vsync
+
+After the wake fix, Setup (`TVSetup`, bundle `com.apple.purplebuddy`) launched and presented its first
+screen (`SATVHelloViewController`, the cursive "hello"). Yet the window server swapped only a handful of
+frames, then went silent.
+
+`ustacks=backboardd ustacks_at=420` showed every backboardd thread idle in `mach_msg`, including
+`CA::Render::Server::server_thread` and `CA::WindowServer::IOMFBServer::thread_body`. So the window server
+wasn't stuck: it didn't think anything was due.
+
+`CA::WindowServer::IOMFBServer::vsync_callback(fb, t0, t1, x, server)` (QuartzCore, 23L243):
+- It takes `t1 + x` as the time of the **next** refresh.
+- It renders only if that time is at or after the earliest pending update, `this+0x488`.
+- Otherwise it just collects, counts down `this+0x578`, and turns refreshes off at zero.
+- `set_next_update` turns them back on only for an update due earlier than the one still pending.
+
+On Apple's hardware `x` is the refresh period. MiniIOMobileFramebuffer, from HakiOS for iOS, sent a
+refresh **count** there. So CoreAnimation always believed the next refresh was "now" and every update a
+frame away: it never rendered a client's update. It drew only when the display state changed (boot logo,
+power-off).
+
+The fixes are in `iokit/Kernel/MiniIOMobileFramebuffer.cpp`:
+- The vsync notification's third value is now the refresh period in mach ticks.
+- New boot-arg `fb_vsync_keep` (default 1): refreshes go on after the window server turns them off. Its
+  callback copes with refreshes it didn't ask for, and late refreshes under TCG can no longer strand a
+  pending update.
+
+## 14. Skipping Setup
+
+Setup's first screen waits for a Siri Remote to pair, and the Pi has no remote yet. `prepare-tvos-root.sh`
+writes `com.apple.purplebuddy.plist` with `ForceNoBuddy`, `SetupDone` and `SetupFinishedAllSteps`.
+`BYSetupAssistantNeedsToRun()` (SetupAssistant.framework) returns NO on `ForceNoBuddy` ("... is NO due to
+ForceNoBuddy."), and PineBoard goes to the Home screen. `SETUP=1 scripts/update-tvos-sd.sh` removes the file
+to run Setup again.
+
+### Seeing an app's own log
+
+`exec_env=NAME,...:OS_ACTIVITY_DT_MODE=YES`, with libtvpi injected into those programs (for example
+`exec_inject=/usr/local/lib/libtvpi.dylib,containermanagerd,backboardd,PineBoard,TVSetup`), mirrors their
+unified log to stderr. libtvpi then points stderr, which is `/dev/null` for apps and XPC services, at
+`/dev/console`.

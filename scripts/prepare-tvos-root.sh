@@ -9,6 +9,9 @@
 #  - PreBoard's failed-boot count: PineBoard adds one at every launch and clears it only before sleep, so
 #    test boots that are just switched off pile it up, and past a few PreBoard takes the screen with
 #    Recovery Mode (DataMigrator asks for it). Cleared here at every update, with its RecoveryActions.
+#  - com.apple.purplebuddy ForceNoBuddy (unless SETUP=1): Setup (TVSetup) needs a remote to get past its first
+#    screen, and the Pi has none yet; with ForceNoBuddy BYSetupAssistantNeedsToRun() says NO and PineBoard goes
+#    to the Home screen.
 #  - Watchdog scales: under QEMU's TCG every app misses FrontBoard's launch watchdog (10 s).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
@@ -23,9 +26,9 @@ P=private/var/mobile/Library/Preferences
 mkdir -p "$R/$P" "$R/private/var/keybags"
 own 0 0 private/var/keybags; chmod 700 "$R/private/var/keybags"
 
-python3 - "$R" "$BUILD" <<'PY'
+python3 - "$R" "$BUILD" "${SETUP:-0}" <<'PY'
 import plistlib, sys, os
-root, build = sys.argv[1], sys.argv[2]
+root, build, setup = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
 P = os.path.join(root, 'private/var/mobile/Library/Preferences')
 def put(path, d):
     with open(path, 'wb') as f:
@@ -39,12 +42,19 @@ watchdogs = {'FBDisableWatchdog': True, 'BKNoWatchdogs': True, 'FBLaunchWatchdog
 for domain in ('com.apple.frontboard', 'com.apple.springboard', 'com.apple.backboardd', 'com.apple.PineBoard'):
     put(os.path.join(P, domain + '.plist'), watchdogs)
 put(os.path.join(P, 'com.apple.coremedia.plist'), {'wirelessdisplay_max_count': 0})
+buddy = os.path.join(P, 'com.apple.purplebuddy.plist')
+if setup:
+    if os.path.exists(buddy):
+        os.remove(buddy)
+else:
+    put(buddy, {'ForceNoBuddy': True, 'SetupDone': True, 'SetupFinishedAllSteps': True})
 print('prepare-tvos-root: build', build)
 PY
 chmod 600 "$R/private/var/keybags/persona.kb"; own 0 0 private/var/keybags/persona.kb
 for f in com.apple.migration com.apple.frontboard com.apple.springboard com.apple.backboardd com.apple.PineBoard com.apple.coremedia; do
   own 501 501 "$P/$f.plist"
 done
+[ "${SETUP:-0}" = 1 ] || own 501 501 "$P/com.apple.purplebuddy.plist"
 # libtvpi.dylib: our fixes inside Apple's daemons (userland/libtvpi; the kernel inserts it, kern.exec_inject)
 "$RPX_ROOT/userland/libtvpi/build.sh" "$RPX_ROOT/build/userland/libtvpi.dylib" >/dev/null
 mkdir -p "$R/usr/local/lib"; cp "$RPX_ROOT/build/userland/libtvpi.dylib" "$R/usr/local/lib/"

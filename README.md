@@ -19,8 +19,16 @@ for the research, the findings and the phased plan.
     AMFI/Sandbox, IOSurface, IOMobileFramebuffer, AppleKeyStore and others.
   - The device identity is copied from the IPSW's own device tree.
   - See [docs/TVOS-BRINGUP.md](docs/TVOS-BRINGUP.md) for each blocker and its fix.
-- **Goal:** backboardd + PineBoard (the tvOS UI) drawing through CoreAnimation's software renderer
-  into the Pi's framebuffer.
+- **tvOS UI.** backboardd's window server draws through CoreAnimation's software renderer into
+  the Pi's framebuffer. PineBoard starts HeadBoard, and the **tvOS Home screen** comes up about 4
+  minutes after power-on under QEMU (TCG), with the Top Shelf and the app row:
+
+  ![tvOS Home screen on QEMU raspi4b](docs/tvos-home-topshelf.png)
+
+  - Setup is skipped (`ForceNoBuddy`), because there's no remote yet. Input (a remote or keyboard over
+    HID) is the next step.
+  - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
+    (`docs/tvos-preboard-recovery.png`).
 
 ## Layout
 ```
@@ -71,5 +79,7 @@ hdiutil attach -nobrowse -readonly -noverify -owners on \
 ipsw img4 im4p extract Firmware/all_flash/DeviceTree.j42dap.im4p -o deps/ipsw/extracted/dt/dt.bin
 scripts/make-tvos-sd.sh                                      # build/sd/tvos.img (~10 GB used)
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
+scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
+                                                             # (SETUP=1: run Setup instead of skipping it)
 ```
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.
