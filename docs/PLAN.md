@@ -114,6 +114,9 @@ twilight and HakiOS show which pieces Apple's GUI userland needs from a foreign 
    `notifyd`, `cfprefsd`, `logd`, `runningboardd`, `backboardd`, `lsd`, `PineBoard`…).
 
 ### Phase 3: display path
+0. [x] The loader gets a 1280x720x32 framebuffer from the VideoCore firmware (mailbox channel 8,
+   `loader/Framebuffer.c`) and passes it in `boot_args.Video`. XNU's text video console draws on
+   it (QEMU `screendump`: `scripts/qemu-run.sh`). The console gate still passes.
 1. A kernel `BCM2711Framebuffer` IOService that allocates the firmware framebuffer through the
    mailbox, publishes it to the device tree and serves an `IOMobileFramebuffer`-compatible user
    client (swap-begin/swap-submit/swap-end, display size, vsync events through a timer).
