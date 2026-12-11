@@ -25,8 +25,13 @@ for the research, the findings and the phased plan.
 
   ![tvOS Home screen on QEMU raspi4b](docs/tvos-home-topshelf.png)
 
-  - Setup is skipped (`ForceNoBuddy`), because there's no remote yet. Input (a remote or keyboard over
-    HID) is the next step.
+  - **Input.** Keys typed on the serial port become HID keyboard events in backboardd (kernel
+    `/dev/tvpi-keys`, libtvpi): arrows move the focus, Return selects, Escape is Menu, `h` is Home.
+    `scripts/tv-key.sh right select` or `nc -U build/qemu/serial.sock` while QEMU runs. Settings opens and
+    navigates:
+
+    ![tvOS Settings on QEMU raspi4b](docs/tvos-settings.png)
+  - Setup is skipped (`ForceNoBuddy`); with keys it could now be run (`SETUP=1`), but that is untested.
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
 
@@ -42,6 +47,7 @@ scripts/make-tvos-sd.sh         tvOS SD image: format, copy, first-boot files, j
 scripts/prepare-tvos-root.sh    first-boot files (persona.kb, migration plist, watchdog prefs)
 scripts/mount-tvos.sh           attach + mount build/sd/tvos.img on macOS (to inspect/edit)
 scripts/boot-tvos.sh            build the loader for an SD root and boot tvOS in QEMU
+scripts/tv-key.sh               press keys on the running tvOS (through build/qemu/serial.sock)
 tools/hfs-chown.py              rewrite file owners inside an HFS+ image offline (no sudo)
 tools/trim-jobs.py              drop launchd jobs for hardware we don't have
 tools/mkidentity-tv.py          device identity for the loader, from the IPSW DeviceTree
@@ -85,6 +91,7 @@ ipsw img4 im4p extract Firmware/all_flash/DeviceTree.j42dap.im4p -o deps/ipsw/ex
 scripts/make-tvos-sd.sh                                      # build/sd/tvos.img (~10 GB used)
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
 scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
+scripts/tv-key.sh right select menu                          # keys for the running tvOS (serial port)
                                                              # (SETUP=1: run Setup instead of skipping it)
 ```
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.

@@ -317,3 +317,50 @@ to run Setup again.
 `exec_inject=/usr/local/lib/libtvpi.dylib,containermanagerd,backboardd,PineBoard,TVSetup`), mirrors their
 unified log to stderr. libtvpi then points stderr, which is `/dev/null` for apps and XPC services, at
 `/dev/console`.
+
+## 15. Input: the serial console as a keyboard
+
+QEMU's raspi4b has no USB host controller our kernel drives and no Bluetooth, so there is no remote or
+keyboard. What it does have is the PL011 serial port, which already takes input (`serial=3`). The keystrokes
+go from there to tvOS's HID event system in three steps:
+
+1. **Kernel: `/dev/tvpi-keys`** (`bsd/dev/arm/tvpi_keys.c`, BCM2711 only). `cons_cinput()` in
+   `bsd/dev/arm/km.c` gives each byte from the serial input thread to `tvpi_keys_take()` first. While a program
+   holds the device open, the byte goes into a 512-byte ring for it instead of `/dev/console`'s tty, which
+   nothing in tvOS reads. The node is mode 0666 because backboardd runs as `mobile`. Only one reader can have it
+   open at a time; anyone else gets EBUSY. `read()` blocks, and `O_NONBLOCK` is honoured: the reader needs it
+   to tell a lone Escape from the start of an arrow's escape sequence. On close, keys go back to the console.
+2. **backboardd: virtual HID services** (`userland/libtvpi/libtvpi.m`, "keys from the serial console"). A
+   thread waits 3 s for backboardd's event server, then makes two services through
+   `IOHIDVirtualServiceClientCreateWithCallbacks`: a keyboard (page 1, usage 6) and a consumer control
+   (page 0xc, usage 1). This is HakiOS's method (`userland/src/inject.c`): a service made while the event
+   server is still starting may never be opened, so it is made again until `DeviceOpenedByEventSystem` is
+   set on it.
+3. **Keys to events.** Each key is sent as a down then an up `IOHIDEventCreateKeyboardEvent`, 30 ms apart.
+   tvOS handles a keyboard the way it handles a Bluetooth one:
+
+   | Typed | HID usage | tvOS |
+   | --- | --- | --- |
+   | arrows (`ESC [ A`..`D`), or w a s d | keyboard 0x52 0x51 0x4f 0x50 | move the focus |
+   | Return | keyboard 0x28 | select |
+   | Escape, Backspace | keyboard 0x29 | Menu (back) |
+   | `m` | consumer 0x40 | the remote's Menu |
+   | `h` | consumer 0x223 (AC Home) | Home |
+   | space | consumer 0xcd | play/pause |
+
+`scripts/qemu-run.sh` now attaches the serial port to a socket, `build/qemu/serial.sock`, and keeps
+`serial.log` as its log file. To send keys, run `scripts/tv-key.sh right select menu ...`, or type
+interactively with `nc -U build/qemu/serial.sock`.
+
+Checked on QEMU: Right moved the focus from Photos to Settings (`docs/tvos-input-focus-settings.png`),
+Return opened Settings (`docs/tvos-settings.png`), Down moved down its list, and Escape went back to the Home
+screen. Pressing keys also resets PineBoard's idle timers, so the screen saver and sleep (sections 12 and 14)
+only come after real idle time.
+
+### A spinlock timeout under QEMU
+
+One boot panicked with `Ticket spinlock[...] timeout after 7847375 ticks; cticket: 0x78, ..., waiting for
+0x78, current owner: 0`. The lock was free when the panic fired: the waiter's own ticket had come up. The
+waiting vCPU had simply not run for longer than `TLockTimeOut`, which is half of `LockTimeOut`, about 55 ms at
+the 54 MHz timebase. QEMU's vCPUs are host threads, and macOS can deschedule one for that long. `boot-tvos.sh`
+now passes `slto_us=1000000 tlto_us=1000000`, which gives spinlocks 1 s. Real hardware would not need this.

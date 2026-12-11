@@ -48,6 +48,9 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
 
 extern const char *getprogname(void);
 
@@ -236,6 +239,339 @@ window_server_fixes(void)
 	    VSLOT(VT_WS_IOSURFACE, 0xb8), CA_COPY_IOSURFACE, (void *)cpu_copy_iosurface);
 }
 
+/* ---- backboardd: keys from the serial console ---------------------------------------------------- */
+
+/*
+ * QEMU's raspi4b has no USB keyboard and no remote. The kernel hands the serial console's keystrokes to
+ * /dev/tvpi-keys while a program holds it open (bsd/dev/arm/tvpi_keys.c), and this thread turns them into
+ * keyboard events from two HID services of our own inside backboardd's event server, as a Bluetooth keyboard's
+ * would be: tvOS moves the focus with the arrow keys, selects with Return, and takes Escape as Menu.
+ *
+ *   arrows (ESC [ A-D)  up down right left        Return / Enter   select
+ *   Escape, Backspace   Menu (back)                space            play/pause
+ *   h                   TV / Home                  m                Menu, the remote's button
+ */
+typedef struct __IOHIDEvent *IOHIDEventRef;
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+
+struct virtual_service_callbacks {      /* IOHIDVirtualServiceClientCallbacksV2 */
+	uint64_t version;               /* 2 */
+	void (*notification)(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, CFDictionaryRef property);
+	Boolean (*setProperty)(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value);
+	CFTypeRef (*copyProperty)(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key);
+	IOHIDEventRef (*copyEvent)(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, IOHIDEventRef matching,
+	    uint32_t options);
+	int (*setOutputEvent)(void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event);
+	CFTypeRef (*copyMatchingEvent)(void *target, void *refcon, IOHIDServiceClientRef service, CFDictionaryRef matching);
+};
+
+static IOHIDEventSystemClientRef (*hid_client_create)(CFAllocatorRef, int, CFDictionaryRef);
+static void (*hid_client_schedule)(IOHIDEventSystemClientRef, dispatch_queue_t);
+static IOHIDServiceClientRef (*hid_service_create)(IOHIDEventSystemClientRef, CFDictionaryRef, const struct virtual_service_callbacks *,
+    void *, void *);
+static Boolean (*hid_service_remove)(IOHIDServiceClientRef);
+static Boolean (*hid_service_dispatch)(IOHIDServiceClientRef, IOHIDEventRef);
+static IOHIDEventRef (*hid_keyboard_event)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+
+#define HID_CLIENT_SIMPLE       4
+#define HID_CLIENT_RATE_CONTROLLED 3
+#define PAGE_DESKTOP            0x01
+#define USAGE_KEYBOARD          0x06
+#define PAGE_KEYBOARD           0x07
+#define PAGE_CONSUMER           0x0c
+#define USAGE_CONSUMER_CONTROL  0x01
+
+struct key_service {
+	CFMutableDictionaryRef properties;
+	volatile bool opened;
+	const char *name;
+};
+
+static Boolean
+key_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value)
+{
+	struct key_service *k = refcon;
+
+	if (key != NULL && value != NULL) {
+		CFDictionarySetValue(k->properties, key, value);
+		if (CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) && CFGetTypeID(value) == CFBooleanGetTypeID() &&
+		    CFBooleanGetValue(value)) {
+			k->opened = true;
+		}
+	}
+	return true;
+}
+
+static CFTypeRef
+key_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
+{
+	CFTypeRef value = key != NULL ? CFDictionaryGetValue(((struct key_service *)refcon)->properties, key) : NULL;
+
+	return value != NULL ? CFRetain(value) : NULL;
+}
+
+static void
+key_notification(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service, __unused uint32_t type,
+    __unused CFDictionaryRef property)
+{
+}
+
+static IOHIDEventRef
+key_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service, __unused uint32_t type,
+    __unused IOHIDEventRef matching, __unused uint32_t options)
+{
+	return NULL;
+}
+
+static const struct virtual_service_callbacks key_callbacks = {
+	.version = 2, .notification = key_notification, .setProperty = key_set_property,
+	.copyProperty = key_copy_property, .copyEvent = key_copy_event,
+};
+
+static CFNumberRef
+cf_int(int value)
+{
+	return CFNumberCreate(NULL, kCFNumberIntType, &value);
+}
+
+/*
+ * A service of ours in the event server. backboardd is still starting when this runs: a service made at the
+ * wrong moment is never opened, so it is made again until the event server has opened it (HakiOS's experience).
+ */
+static IOHIDServiceClientRef
+make_key_service(IOHIDEventSystemClientRef client, const char *name, int page, int usage)
+{
+	struct key_service *k = calloc(1, sizeof(*k));
+	CFMutableDictionaryRef p = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef pair = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef page_n = cf_int(page), usage_n = cf_int(usage), zero = cf_int(0);
+	CFStringRef product = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+	CFArrayRef pairs;
+	IOHIDServiceClientRef service = NULL;
+
+	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_n);
+	CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_n);
+	pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
+	CFDictionarySetValue(p, CFSTR("PrimaryUsagePage"), page_n);
+	CFDictionarySetValue(p, CFSTR("PrimaryUsage"), usage_n);
+	CFDictionarySetValue(p, CFSTR("DeviceUsagePage"), page_n);
+	CFDictionarySetValue(p, CFSTR("DeviceUsage"), usage_n);
+	CFDictionarySetValue(p, CFSTR("DeviceUsagePairs"), pairs);
+	CFDictionarySetValue(p, CFSTR("Built-In"), kCFBooleanFalse);
+	CFDictionarySetValue(p, CFSTR("Transport"), CFSTR("USB"));
+	CFDictionarySetValue(p, CFSTR("Manufacturer"), CFSTR("libtvpi"));
+	CFDictionarySetValue(p, CFSTR("Product"), product);
+	CFDictionarySetValue(p, CFSTR("VendorID"), zero);
+	CFDictionarySetValue(p, CFSTR("ProductID"), zero);
+	CFRelease(page_n);
+	CFRelease(usage_n);
+	CFRelease(zero);
+	CFRelease(product);
+	CFRelease(pairs);
+	CFRelease(pair);
+	k->properties = p;
+	k->name = name;
+	for (int attempt = 1; attempt <= 20; attempt++) {
+		k->opened = false;
+		service = hid_service_create(client, p, &key_callbacks, NULL, k);
+		if (service == NULL) {
+			break;
+		}
+		for (int tenths = 0; tenths < 20 && !k->opened; tenths++) {
+			usleep(100000);
+		}
+		if (k->opened) {
+			break;
+		}
+		fprintf(stderr, "libtvpi: input: the event server has not opened \"%s\" (attempt %d): making it again\n", name, attempt);
+		hid_service_remove(service);
+		CFRelease(service);
+		service = NULL;
+	}
+	return service;
+}
+
+static IOHIDServiceClientRef keyboard, consumer;
+static unsigned keys_sent;
+
+static void
+press(IOHIDServiceClientRef service, uint32_t page, uint32_t usage, const char *what)
+{
+	for (int down = 1; down >= 0; down--) {
+		IOHIDEventRef event = hid_keyboard_event(NULL, mach_absolute_time(), page, usage, (Boolean)down, 0);
+
+		if (event != NULL) {
+			hid_service_dispatch(service, event);
+			CFRelease(event);
+		}
+		if (down) {
+			usleep(30000);
+		}
+	}
+	if (keys_sent++ < 200) {
+		fprintf(stderr, "libtvpi: input: %s\n", what);
+	}
+}
+
+/* one key from the console: a byte, or the final byte of an escape sequence (escape: true) */
+static void
+console_key(unsigned char c, bool escape)
+{
+	if (escape) {
+		switch (c) {
+		case 'A': press(keyboard, PAGE_KEYBOARD, 0x52, "up"); return;
+		case 'B': press(keyboard, PAGE_KEYBOARD, 0x51, "down"); return;
+		case 'C': press(keyboard, PAGE_KEYBOARD, 0x4f, "right"); return;
+		case 'D': press(keyboard, PAGE_KEYBOARD, 0x50, "left"); return;
+		default: return;
+		}
+	}
+	switch (c) {
+	case '\r': case '\n': press(keyboard, PAGE_KEYBOARD, 0x28, "select (return)"); return;
+	case 0x1b: case 0x7f: case 0x08: press(keyboard, PAGE_KEYBOARD, 0x29, "menu (escape)"); return;
+	case ' ': press(consumer, PAGE_CONSUMER, 0xcd, "play/pause"); return;
+	case 'm': press(consumer, PAGE_CONSUMER, 0x40, "menu (remote)"); return;
+	case 'h': press(consumer, PAGE_CONSUMER, 0x223, "home"); return;
+	case 'w': press(keyboard, PAGE_KEYBOARD, 0x52, "up"); return;
+	case 's': press(keyboard, PAGE_KEYBOARD, 0x51, "down"); return;
+	case 'd': press(keyboard, PAGE_KEYBOARD, 0x4f, "right"); return;
+	case 'a': press(keyboard, PAGE_KEYBOARD, 0x50, "left"); return;
+	default:
+		if (keys_sent++ < 200) {
+			fprintf(stderr, "libtvpi: input: byte %#x: not a key here\n", c);
+		}
+	}
+}
+
+/*
+ * The next byte from /dev/tvpi-keys. quick: only one that comes within 80 ms (what follows an Escape that
+ * starts a sequence is typed with it), -1 if none did. -2: the device failed.
+ */
+static int
+next_byte(int device, bool quick)
+{
+	static unsigned char buffer[64];
+	static ssize_t have, used;
+
+	if (used == have) {
+		ssize_t n;
+
+		if (quick) {
+			int flags = fcntl(device, F_GETFL);
+
+			usleep(80000);
+			fcntl(device, F_SETFL, flags | O_NONBLOCK);
+			n = read(device, buffer, sizeof(buffer));
+			fcntl(device, F_SETFL, flags);
+			if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+				return -1;
+			}
+		} else {
+			while ((n = read(device, buffer, sizeof(buffer))) < 0 && errno == EINTR) {
+			}
+		}
+		if (n <= 0) {
+			fprintf(stderr, "libtvpi: input: /dev/tvpi-keys: %s\n", n < 0 ? strerror(errno) : "closed");
+			return -2;
+		}
+		have = n;
+		used = 0;
+	}
+	return buffer[used++];
+}
+
+static void *
+console_keys_thread(__unused void *arg)
+{
+	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
+	IOHIDEventSystemClientRef client = NULL;
+	int device;
+
+	pthread_setname_np("libtvpi keys");
+	sleep(3);                       /* let backboardd get as far as starting its event server */
+	for (unsigned i = 0; keyboard == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+		client = hid_client_create(NULL, types[i], NULL);
+		if (client == NULL) {
+			continue;
+		}
+		hid_client_schedule(client, dispatch_queue_create("libtvpi.keys", NULL));
+		keyboard = make_key_service(client, "libtvpi serial keyboard", PAGE_DESKTOP, USAGE_KEYBOARD);
+	}
+	if (keyboard == NULL) {
+		fprintf(stderr, "libtvpi: input: no keyboard service: no keys\n");
+		return NULL;
+	}
+	consumer = make_key_service(client, "libtvpi serial remote", PAGE_CONSUMER, USAGE_CONSUMER_CONTROL);
+	if (consumer == NULL) {
+		consumer = keyboard;
+	}
+	while ((device = open("/dev/tvpi-keys", O_RDONLY | O_CLOEXEC)) < 0) {
+		if (errno != EBUSY && errno != EINTR) {
+			fprintf(stderr, "libtvpi: input: /dev/tvpi-keys: %s: no keys\n", strerror(errno));
+			return NULL;
+		}
+		sleep(1);               /* the backboardd of before still has it */
+	}
+	fprintf(stderr, "libtvpi: input: keys from the serial console: arrows/wasd, Return, Esc (Menu), h (Home), space\n");
+	for (;;) {
+		int c = next_byte(device, false);
+
+		if (c < 0) {
+			break;
+		}
+		if (c != 0x1b) {
+			console_key((unsigned char)c, false);
+			continue;
+		}
+		/* Escape: alone it is Menu; followed at once by [ or O it starts an arrow's sequence */
+		c = next_byte(device, true);
+		if (c == -2) {
+			break;
+		}
+		if (c != '[' && c != 'O') {
+			console_key(0x1b, false);
+			if (c >= 0) {
+				console_key((unsigned char)c, false);
+			}
+			continue;
+		}
+		do {                            /* parameters, up to the sequence's final byte */
+			c = next_byte(device, true);
+		} while (c >= 0 && !(c >= 0x40 && c <= 0x7e));
+		if (c == -2) {
+			break;
+		}
+		if (c >= 0) {
+			console_key((unsigned char)c, true);
+		}
+	}
+	close(device);
+	return NULL;
+}
+
+static void
+console_keys_start(void)
+{
+	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+	pthread_t thread;
+
+	hid_client_create = dlsym(iokit, "IOHIDEventSystemClientCreateWithType");
+	hid_client_schedule = dlsym(iokit, "IOHIDEventSystemClientScheduleWithDispatchQueue");
+	hid_service_create = dlsym(iokit, "IOHIDVirtualServiceClientCreateWithCallbacks");
+	hid_service_remove = dlsym(iokit, "IOHIDVirtualServiceClientRemove");
+	hid_service_dispatch = dlsym(iokit, "IOHIDVirtualServiceClientDispatchEvent");
+	hid_keyboard_event = dlsym(iokit, "IOHIDEventCreateKeyboardEvent");
+	if (!hid_client_create || !hid_client_schedule || !hid_service_create || !hid_service_remove || !hid_service_dispatch ||
+	    !hid_keyboard_event) {
+		fprintf(stderr, "libtvpi: input: IOKit's HID event functions are not all there: no keys\n");
+		return;
+	}
+	if (pthread_create(&thread, NULL, console_keys_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+
 /* ---- containermanagerd ------------------------------------------------------------------------- */
 
 static int
@@ -324,6 +660,7 @@ libtvpi_init(void)
 
 	if (strcmp(name, "backboardd") == 0) {
 		window_server_fixes();
+		console_keys_start();
 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
 		apply_fixes(container_manager_fixes);
 	} else if (strcmp(name, "PineBoard") == 0) {

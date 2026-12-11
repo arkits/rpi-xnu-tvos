@@ -10,10 +10,12 @@ attached() { [[ "$(hdiutil info)" == *"$IMG"* ]]; }
 if [[ "$(mount)" == *"$RPX_ROOT/build/sd/root"* ]]; then diskutil unmount "$RPX_ROOT/build/sd/root" >/dev/null; fi
 for i in 1 2 3 4 5; do attached || break; hdiutil detach "$(cat "$RPX_ROOT/build/sd/disk.dev")" >/dev/null 2>&1 || sleep 2; done
 if attached; then echo "tvos.img is still attached to macOS"; exit 1; fi
+# slto_us/tlto_us: spinlock timeouts of 1 s, not 55 ms -- QEMU's virtual CPUs are host threads, and one the host
+# deschedules looks like a stuck lock owner to the others ("Ticket spinlock ... timeout", docs/TVOS-BRINGUP.md)
 if [ -z "${NOLOADER:-}" ]; then
   [ -f "$RPX_ROOT/build/sd/empty-root.img" ] || mkfile -n 4k "$RPX_ROOT/build/sd/empty-root.img"
   make -C "$XOP/loader" TEST_ENTROPY=1 ROOT_IMAGE="$RPX_ROOT/build/sd/empty-root.img" ROOTDEV=sd0 IDENTITY="$RPX_ROOT/build/identity/identity.h" \
-    BOOTARGS="launchd_unsecure_cache=1 ${BOOTARGS:-}" SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all \
+    BOOTARGS="launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 ${BOOTARGS:-}" SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all \
     > "$RPX_ROOT/build-loader.log" 2>&1 || { tail -5 "$RPX_ROOT/build-loader.log"; exit 1; }
 fi
 QEMU_EXTRA="-drive if=sd,format=raw,file=$IMG ${QEMU_EXTRA:-}" "$RPX_ROOT/scripts/qemu-run.sh" "${1:-NEVER-MATCH}" "${2:-600}"

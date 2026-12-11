@@ -1,13 +1,15 @@
 #!/bin/bash
 # Boot loader.img on QEMU raspi4b headless; wait for a serial marker; screendump; quit.
 # usage: qemu-run.sh [marker] [timeout_s] [image]   -> build/qemu/{serial.log,screen.png}
+# The serial port is also the socket build/qemu/serial.sock: type into it (scripts/tv-key.sh, or nc -U) while it runs.
 set -u
 source "$(dirname "$0")/env.sh"
 MARK=${1:-"darwin#"}; TMO=${2:-240}; IMG=${3:-$XOP/loader/build/loader.img}
-O=$RPX_ROOT/build/qemu; mkdir -p "$O"; rm -f "$O"/{serial.log,screen.*,m.sock}
+O=$RPX_ROOT/build/qemu; mkdir -p "$O"; rm -f "$O"/{serial.log,screen.*,m.sock,serial.sock}
 SOCK=$O/m.sock
 $QEMU -M raspi4b -kernel "$IMG" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" \
-  -display none -serial file:"$O/serial.log" -monitor unix:"$SOCK",server,nowait ${QEMU_EXTRA:-} \
+  -display none -chardev socket,id=ser0,path="$O/serial.sock",server=on,wait=off,logfile="$O/serial.log" \
+  -serial chardev:ser0 -monitor unix:"$SOCK",server,nowait ${QEMU_EXTRA:-} \
   < /dev/null > "$O/qemu.out" 2>&1 &
 QPID=$!
 end=$((SECONDS+TMO)); found=0
