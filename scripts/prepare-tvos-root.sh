@@ -26,9 +26,9 @@ P=private/var/mobile/Library/Preferences
 mkdir -p "$R/$P" "$R/private/var/keybags"
 own 0 0 private/var/keybags; chmod 700 "$R/private/var/keybags"
 
-python3 - "$R" "$BUILD" "${SETUP:-0}" <<'PY'
+python3 - "$R" "$BUILD" "${SETUP:-0}" "${LITE_UI:-0}" <<'PY'
 import plistlib, sys, os
-root, build, setup = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
+root, build, setup, lite_ui = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4] == '1'
 P = os.path.join(root, 'private/var/mobile/Library/Preferences')
 def put(path, d):
     with open(path, 'wb') as f:
@@ -48,10 +48,24 @@ if setup:
         os.remove(buddy)
 else:
     put(buddy, {'ForceNoBuddy': True, 'SetupDone': True, 'SetupFinishedAllSteps': True})
+# LITE_UI=1: Reduce Transparency and Reduce Motion, for fewer blurs and animations in CoreAnimation's software
+# renderer. Measured, it did not raise the frame rate on QEMU (docs/TVOS-BRINGUP.md, 17), so it is off by default.
+# Merged into what tvOS keeps there; without LITE_UI=1 the two keys are taken out again.
+ax = os.path.join(P, 'com.apple.Accessibility.plist')
+try:
+    axd = plistlib.load(open(ax, 'rb'))
+except (FileNotFoundError, plistlib.InvalidFileException):
+    axd = {}
+for key in ('EnhancedBackgroundContrastEnabled', 'ReduceMotionEnabled'):
+    if lite_ui:
+        axd[key] = True
+    else:
+        axd.pop(key, None)
+put(ax, axd)
 print('prepare-tvos-root: build', build)
 PY
 chmod 600 "$R/private/var/keybags/persona.kb"; own 0 0 private/var/keybags/persona.kb
-for f in com.apple.migration com.apple.frontboard com.apple.springboard com.apple.backboardd com.apple.PineBoard com.apple.coremedia; do
+for f in com.apple.Accessibility com.apple.migration com.apple.frontboard com.apple.springboard com.apple.backboardd com.apple.PineBoard com.apple.coremedia; do
   own 501 501 "$P/$f.plist"
 done
 [ "${SETUP:-0}" = 1 ] || own 501 501 "$P/com.apple.purplebuddy.plist"
@@ -62,6 +76,16 @@ own 0 0 usr/local/lib/libtvpi.dylib
 # PreBoard's failed-boot count and recovery record (see above)
 rm -f "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount" \
       "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/RecoveryActions"
+
+# The Bluetooth audio HAL plugin: with no bluetoothd (trim-jobs.py) it looks up com.apple.BTAudioHALPlugin.xpc
+# again at once for ever, some 220 times a second, and audiomxd and launchd keep a processor and a half busy
+# (docs/TVOS-BRINGUP.md, 17). Moved out of Plug-Ins/HAL, where coreaudio loads plugins from; BT_AUDIO=1 puts it back.
+HAL=$R/System/Library/Audio/Plug-Ins
+if [ "${BT_AUDIO:-0}" = 1 ]; then
+  [ -d "$HAL/HAL.disabled/BTAudioHALPlugin.driver" ] && mv "$HAL/HAL.disabled/BTAudioHALPlugin.driver" "$HAL/HAL/"
+elif [ -d "$HAL/HAL/BTAudioHALPlugin.driver" ]; then
+  mkdir -p "$HAL/HAL.disabled"; mv "$HAL/HAL/BTAudioHALPlugin.driver" "$HAL/HAL.disabled/"
+fi
 
 # Files macOS leaves on a volume it mounted
 rm -rf "$R/.fseventsd" "$R/.Spotlight-V100" "$R/.Trashes" 2>/dev/null || true

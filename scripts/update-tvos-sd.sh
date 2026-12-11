@@ -4,6 +4,8 @@
 # usage: update-tvos-sd.sh [trim-jobs.py options, e.g. --verbose com.apple.backboardd,com.apple.PineBoard]
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
+# never while a QEMU has the image open: macOS and the guest would both write the volume
+if pgrep -f "qemu-system-aarch64.*tvos.img" >/dev/null; then echo "a QEMU is running on tvos.img: stop it first"; exit 1; fi
 S=$RPX_ROOT/build/sd
 [[ "$(mount)" == *"$S/root"* ]] || "$RPX_ROOT/scripts/mount-tvos.sh" >/dev/null
 "$RPX_ROOT/scripts/prepare-tvos-root.sh" "$S/root"

@@ -33,6 +33,10 @@ for the research, the findings and the phased plan.
     ![tvOS Settings on QEMU raspi4b](docs/tvos-settings.png)
   - Setup is skipped (`ForceNoBuddy`); with keys it could now be run (`SETUP=1`), but that is untested.
   - No daemon crashes during boot anymore: lsd's nil-persona abort is patched in libtvpi.
+  - **Performance.** The idle Home screen used all four CPUs on daemons with nothing to do (iMessage, Siri,
+    HomeKit, and a Bluetooth audio plugin looking up a missing service 220 times a second); now about 45%. Boot to
+    the Home screen app is about 190 s (was 240 s). Navigation is still 2-3 frames a second, bound by CoreAnimation's
+    software renderer under emulation: see docs/TVOS-BRINGUP.md, section 17.
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
 

@@ -51,6 +51,7 @@
 #include <errno.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <os/lock.h>
 
 extern const char *getprogname(void);
 
@@ -629,6 +630,52 @@ pineboard_fixes(void)
 	return replace_instance_method("SSDisplay", "setState:completion:", (IMP)display_set_state);
 }
 
+/* ---- any process: which services it looks up (TVPI_XPC_TRACE) ---------------------------------------- */
+
+/*
+ * A daemon that looks up a service nobody provides tries again at once, for ever: launchd answers each lookup and
+ * logs it, and the two of them keep processors busy (docs/TVOS-BRINGUP.md, 17). With TVPI_XPC_TRACE set (boot-arg
+ * exec_env=NAME:TVPI_XPC_TRACE=1, libtvpi injected into NAME), every mach service the process connects to is said
+ * on stderr, the first 3 times for each name and then every 100th.
+ */
+#include <xpc/xpc.h>
+/* (the tvOS SDK marks it unavailable; it is in libxpc all the same, and its clients call it) */
+extern xpc_connection_t tvpi_xpc_create_mach_service(const char *name, dispatch_queue_t queue, uint64_t flags)
+    __asm__("_xpc_connection_create_mach_service");
+
+static bool xpc_trace;
+static struct { char name[96]; unsigned count; } xpc_names[64];
+static os_unfair_lock xpc_names_lock = OS_UNFAIR_LOCK_INIT;
+
+static xpc_connection_t
+traced_create_mach_service(const char *name, dispatch_queue_t queue, uint64_t flags)
+{
+	if (xpc_trace && name != NULL) {
+		unsigned count = 0;
+
+		os_unfair_lock_lock(&xpc_names_lock);
+		for (unsigned i = 0; i < 64; i++) {
+			if (xpc_names[i].name[0] == 0) {
+				strlcpy(xpc_names[i].name, name, sizeof(xpc_names[i].name));
+			}
+			if (strncmp(xpc_names[i].name, name, sizeof(xpc_names[i].name) - 1) == 0) {
+				count = ++xpc_names[i].count;
+				break;
+			}
+		}
+		os_unfair_lock_unlock(&xpc_names_lock);
+		if (count <= 3 || count % 100 == 0) {
+			fprintf(stderr, "libtvpi: %s[%d]: connects to %s (%u times)\n", getprogname(), getpid(), name, count);
+		}
+	}
+	return tvpi_xpc_create_mach_service(name, queue, flags);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static struct { const void *replacement, *replacee; } interpose_xpc[] = {
+	{ (const void *)traced_create_mach_service, (const void *)tvpi_xpc_create_mach_service },
+};
+
 /* ---- start --------------------------------------------------------------------------------------- */
 
 /* a class may be in a framework loaded after us: try again as images are added */
@@ -660,7 +707,7 @@ log_to_console(void)
 	struct stat st, null_st;
 	int fd;
 
-	if (getenv("OS_ACTIVITY_DT_MODE") == NULL) {
+	if (getenv("OS_ACTIVITY_DT_MODE") == NULL && getenv("TVPI_XPC_TRACE") == NULL) {
 		return;
 	}
 	if (fstat(STDERR_FILENO, &st) == 0 && stat("/dev/null", &null_st) == 0 &&
@@ -682,6 +729,7 @@ libtvpi_init(void)
 	const char *name = getprogname();
 
 	log_to_console();
+	xpc_trace = getenv("TVPI_XPC_TRACE") != NULL;
 
 	if (strcmp(name, "backboardd") == 0) {
 		window_server_fixes();

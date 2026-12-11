@@ -374,3 +374,44 @@ persona's unique string to a set. The string is nil, because the kernel has no p
 now injected into lsd too (`EXEC_INJECT_DEFAULT` ends in `lsd`) and replaces the method with one that does
 nothing. With no personas, there is nothing for it to record. Checked: lsd runs the whole boot as one process
 ("persona update skipped (no personas)"), and there is no `userabort`.
+
+## 17. Performance: where the processors went
+
+Measured with the kernel's `top` (boot-args `ustacks=top ustacks_at=30 ustacks_ms=30000`: each process's share of
+the processors every 30 s; 400% is all four), and with stack samples of the busy processes (`ustacks=NAME,NAME,...`,
+now a list).
+
+**The idle Home screen kept all four processors busy (about 397%)**, almost none of it the user interface:
+
+| Cause | Cost | Fix |
+| --- | --- | --- |
+| imagent (iMessage), parsecd (Siri suggestions), homed (HomeKit), analytics, iCloud, Siri: no account, network or use here | imagent 120-210%, parsecd 80-90%, homed 30-45% | `trim-jobs.py` LEAN list, on by default (`--full` keeps them) |
+| SiriHeadlessService, once assistantd was gone: reconnects at once, for ever; launchd answers and logs each lookup | itself 73%, launchd 120%, logd 34% | SiriHeadlessService in LEAN too |
+| audiomxd's Bluetooth audio HAL plugin: no bluetoothd, so `com.apple.BTAudioHALPlugin.xpc` is looked up some 220 times a second (53,000 in 4 minutes) | audiomxd 46%, launchd 90% | `prepare-tvos-root.sh` moves `BTAudioHALPlugin.driver` out of `Plug-Ins/HAL` (`BT_AUDIO=1` puts it back) |
+
+The lookup storms were found with libtvpi's `TVPI_XPC_TRACE`: boot-args
+`exec_inject=/usr/local/lib/libtvpi.dylib,...,NAME exec_env=NAME:TVPI_XPC_TRACE=1` print every mach service NAME
+connects to (the first three times for each, then every 100th). After the three fixes the idle Home screen is
+**about 45% busy**.
+
+**Boot: 30 s of nothing, and an occasional hang.** `IOKitInitializeTime()` waits up to 30 s for an `IORTC`, which
+the Pi does not have: every boot sat idle there (the first `top` at 30 s found 0%), and now and then the 30 s timer
+never fired and the boot stopped for good after "using N buffer headers" (seen twice in about 15 boots, with and
+without a QEMU window; the last kernel line is `suspend_cluster_powerdown_locked`). On BCM2711 the wait is now 0
+(`iokit/Kernel/IOStartIOKit.cpp`). The Home screen's app starts 184-197 s after QEMU does (`tools/boot-bench.sh`),
+from about 240 s, and none of the boots since has hung. Why a lone long timer can be lost is not understood yet;
+if a boot stalls with all processors idle again, that is the place to look.
+
+**The frame rate: 2-3 frames a second while the focus moves**, and about 400 ms from a key to the first change on
+the screen (`tools/key-latency.py`). The kernel's part is 15-23 ms a frame (copying and scaling 1920x1080 to the
+1280x720 panel). The rest is CoreAnimation's software renderer in backboardd: `CA::OGL::SW::scan_convert`, spread over
+the four processors with `dispatch_apply`, and in it `image_sampler<ARGB8>` -- filtered texture sampling, pixel by
+pixel, under QEMU's instruction translation. The Top Shelf picture fills the screen behind everything and changes
+with the focus, so most of a frame is drawn again for each move. Reduce Transparency and Reduce Motion
+(`LITE_UI=1 scripts/update-tvos-sd.sh`) did not change the frame rate measurably and are off by default.
+Fewer pixels to draw (a 720p interface) is the lever that is left; tvOS's interface is laid out in 1920x1080 points,
+which is what makes that hard.
+
+Two smaller fixes from the same work: `update-tvos-sd.sh` and `mount-tvos.sh` refuse to run while a QEMU has the
+image open (macOS and the guest would both write the volume), and the escape-sequence wait in libtvpi was measured
+not to matter (single-byte keys are as slow).

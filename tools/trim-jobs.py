@@ -13,7 +13,9 @@ started from HakiOS' userland/userland/mkjobs.py (Darwin 26); see docs/TVOS-BRIN
 --verbose label,...: those jobs' unified-log messages (OS_ACTIVITY_DT_MODE) and stderr go to /dev/console,
 the serial port: how a daemon says why it gives up, with no log reader on the device.
 
-usage: trim-jobs.py ROOT [--allow word,...] [--deny word,...] [--verbose label,...] [--list]
+--full: keep the LEAN jobs (Apple ID, iCloud, Siri, analytics services) as well.
+
+usage: trim-jobs.py ROOT [--full] [--allow word,...] [--deny word,...] [--verbose label,...] [--list]
 """
 import plistlib, shutil, sys, os
 
@@ -28,10 +30,21 @@ DENY = [
     'camerad', 'cameraispd', 'usb', 'thermalmonitord',
 ]
 
+# Lean (the default; --full keeps them): services of an Apple ID, iCloud, Siri and analytics, with no account,
+# network or use on the Pi, that spin under emulation. Measured with the kernel's top (ustacks=top) on the idle
+# Home screen: all four processors busy, imagent 120-210%, parsecd 80-90%, homed 30-45% (docs/TVOS-BRINGUP.md, 17).
+LEAN = [
+    'com.apple.imagent', 'com.apple.identityservicesd', 'com.apple.parsecd', 'com.apple.homed',
+    'com.apple.analyticsd', 'com.apple.audioanalyticsd', 'com.apple.geoanalyticsd', 'com.apple.itunescloudd',
+    'com.apple.transparencyd', 'com.apple.swtransparencyd', 'com.apple.telephonyutilities.callservicesd',
+    'com.apple.assistantd', 'com.apple.SiriRequestService', 'com.apple.SiriHeadlessService',
+]
+
 def main():
     args = sys.argv[1:]
     root = args[0]
     allow, extra, verbose, listing = [], [], [], '--list' in args
+    full = '--full' in args
     for i, a in enumerate(args):
         if a == '--allow': allow = args[i + 1].split(',')
         if a == '--deny': extra = args[i + 1].split(',')
@@ -48,7 +61,7 @@ def main():
         label = job.get('Label', '')
         prog = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         hay = f'{label} {prog} {p}'
-        if any(w in hay for w in deny):
+        if any(w in hay for w in deny) or (not full and label in LEAN and label not in allow):
             dropped.append(label)
         else:
             if label in verbose:
