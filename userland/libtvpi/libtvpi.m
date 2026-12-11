@@ -1,9 +1,9 @@
 /*
  * libtvpi.dylib: small fixes inside stock tvOS daemons for the Raspberry Pi port.
  *
- * launchd starts the jobs that need it with DYLD_INSERT_LIBRARIES=/usr/local/lib/libtvpi.dylib
- * (tools/trim-jobs.py --inject); dyld honours that because the kernel's AMFI stand-in allows it.
- * After HakiOS' userland/userland/src/inject.c, which does the same for iOS.
+ * The kernel adds DYLD_INSERT_LIBRARIES=/usr/local/lib/libtvpi.dylib when it execs the programs that
+ * need it (kern.exec_inject; launchd strips DYLD_* from job environments), and dyld honours it because
+ * the kernel's AMFI stand-in allows it. After HakiOS' userland/userland/src/inject.c.
  *
  *   containermanagerd
  *       With kernel personas, it asks usermanagerd for the personas of the mobile user. Apple TV
@@ -19,6 +19,17 @@
  *       AppleM2ScalerCSCDriver). The Pi has no such scaler: every copy failed and every swap was
  *       cancelled, so nothing reached the screen. The copy is done here with the CPU instead.
  *
+ *   PineBoard
+ *       To wake the TV it powers the HDMI port: -[SSDisplay setState:completion:] (ATVSystemState)
+ *       drives an IOAVController, which the Pi doesn't have, so the completion always reports an
+ *       error. PineBoard then never closes its "WakeComplete" latch, and the window server gets no
+ *       new frames after the first: the setup screens are never shown. The Pi's framebuffer is
+ *       always on, so the state change is reported done.
+ *
+ *   any program, with OS_ACTIVITY_DT_MODE set (boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=YES)
+ *       The unified log then also goes to stderr, which for apps and XPC services is /dev/null.
+ *       It is pointed at /dev/console instead, so their log reaches the serial port.
+ *
  * Objective-C methods are replaced by name. C++ virtual functions are replaced in their virtual
  * table, at the address it has in tvOS 23L243's shared cache, after checking that the entry holds
  * the function expected there. Each hook logs what it did on stderr, which the job sends to the
@@ -27,6 +38,10 @@
 #import <Foundation/Foundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <mach-o/dyld.h>
@@ -53,6 +68,20 @@ replace_class_method(const char *class_name, const char *selector, IMP imp)
 	}
 	method_setImplementation(method, imp);
 	fprintf(stderr, "libtvpi: %s: +[%s %s] replaced\n", getprogname(), class_name, selector);
+	return 1;
+}
+
+static int
+replace_instance_method(const char *class_name, const char *selector, IMP imp)
+{
+	Class cls = objc_getClass(class_name);
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (method == NULL) {
+		return 0;
+	}
+	method_setImplementation(method, imp);
+	fprintf(stderr, "libtvpi: %s: -[%s %s] replaced\n", getprogname(), class_name, selector);
 	return 1;
 }
 
@@ -209,21 +238,80 @@ window_server_fixes(void)
 
 /* ---- containermanagerd ------------------------------------------------------------------------- */
 
-static int container_manager_done;
-
-static void
+static int
 container_manager_fixes(void)
 {
-	if (!container_manager_done) {
-		container_manager_done = replace_class_method("MCMUserIdentityCache", "personasAreSupported", (IMP)no);
+	return replace_class_method("MCMUserIdentityCache", "personasAreSupported", (IMP)no);
+}
+
+/* ---- PineBoard ---------------------------------------------------------------------------------- */
+
+static int display_state_calls;
+
+/* -[SSDisplay setState:completion:]: completion(BOOL ok, NSError *error), on SSDisplay's queue */
+static void
+display_set_state(__unused id self, __unused SEL selector, long long state, void (^completion)(BOOL, NSError *))
+{
+	if (display_state_calls++ < 4) {
+		fprintf(stderr, "libtvpi: PineBoard: display state %lld: done (no HDMI port to drive)\n", state);
+	}
+	if (completion != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			completion(YES, nil);
+		});
 	}
 }
 
-/* the class may be in a framework loaded after us: try again as images are added */
+static int
+pineboard_fixes(void)
+{
+	return replace_instance_method("SSDisplay", "setState:completion:", (IMP)display_set_state);
+}
+
+/* ---- start --------------------------------------------------------------------------------------- */
+
+/* a class may be in a framework loaded after us: try again as images are added */
+static int (*pending_fixes)(void);
+static int fixes_done;
+
 static void
 image_added(__unused const struct mach_header *mh, __unused intptr_t slide)
 {
-	container_manager_fixes();
+	if (!fixes_done && pending_fixes != NULL) {
+		fixes_done = pending_fixes();
+	}
+}
+
+static void
+apply_fixes(int (*fixes)(void))
+{
+	fixes_done = fixes();
+	if (!fixes_done) {
+		pending_fixes = fixes;
+		_dyld_register_func_for_add_image(image_added);
+	}
+}
+
+/* stderr to the console when the unified log is mirrored there and stderr would lose it */
+static void
+log_to_console(void)
+{
+	struct stat st, null_st;
+	int fd;
+
+	if (getenv("OS_ACTIVITY_DT_MODE") == NULL) {
+		return;
+	}
+	if (fstat(STDERR_FILENO, &st) == 0 && stat("/dev/null", &null_st) == 0 &&
+	    !(S_ISCHR(st.st_mode) && st.st_rdev == null_st.st_rdev)) {
+		return;                 /* stderr already goes somewhere */
+	}
+	fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		dup2(fd, STDERR_FILENO);
+		close(fd);
+		fprintf(stderr, "libtvpi: %s[%d]: stderr to the console\n", getprogname(), getpid());
+	}
 }
 
 __attribute__((constructor))
@@ -232,13 +320,13 @@ libtvpi_init(void)
 {
 	const char *name = getprogname();
 
+	log_to_console();
+
 	if (strcmp(name, "backboardd") == 0) {
 		window_server_fixes();
-	}
-	if (strncmp(name, "containermanagerd", 17) == 0) {
-		container_manager_fixes();
-		if (!container_manager_done) {
-			_dyld_register_func_for_add_image(image_added);
-		}
+	} else if (strncmp(name, "containermanagerd", 17) == 0) {
+		apply_fixes(container_manager_fixes);
+	} else if (strcmp(name, "PineBoard") == 0) {
+		apply_fixes(pineboard_fixes);
 	}
 }

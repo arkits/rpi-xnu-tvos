@@ -212,3 +212,66 @@ interface at. MiniIOMobileFramebuffer scales each swap to the real 1280x720 fram
 The first frame on the Pi's framebuffer is tvOS's boot logo:
 
 ![tvOS boot logo on QEMU raspi4b](tvos-bootlogo.png)
+
+## 11. PreBoard and the failed-boot count
+
+With frames reaching the screen, the next thing tvOS drew was PreBoard's **Recovery Mode** screen,
+real UIKit interface rendered by tvOS's own system app:
+
+![PreBoard's Recovery Mode on QEMU raspi4b](tvos-preboard-recovery.png)
+
+PreBoard wasn't there for a data migration. `com.apple.migration.plist` already named this build,
+and the last migration had succeeded. It was there because of PineBoard's **failed-boot count**:
+- PineBoard reads `/var/mobile/Library/Caches/com.apple.PreBoard/BootCount` at each launch and
+  adds one ("Boot count:45 / Incremented boot count to 46").
+- PineBoard clears the count only "prior to sleep". A test boot that just gets switched off never
+  clears it.
+- After enough of those, DataMigrator blocks the primary system app and opens PreBoard. PreBoard
+  takes over the screen with Recovery Mode, offering Reset All Settings, Restore and Restart, and
+  records it in `RecoveryActions`.
+- backboardd then kills PineBoard as the blocked system app.
+
+`prepare-tvos-root.sh` now deletes `BootCount` and `RecoveryActions` every time it runs, so
+`update-tvos-sd.sh` before a boot starts the count at zero.
+
+The kernel config is now `xsmall` rather than `bsmall`. With bsmall, tvOS filled the vnode table
+("vnode: table is full, 750 desired").
+
+### Running QEMU on the image
+
+- The image is a journaled HFS+ volume (`newfs_hfs -J`).
+- Two QEMUs writing to it at once corrupted the catalog once. `fsck_hfs -fy` repaired it.
+- `boot-tvos.sh` now refuses to start while another QEMU has the image open.
+
+## 12. PineBoard: waking a TV that has no HDMI port
+
+Once the count was cleared, PineBoard stayed the system app and started Setup (`com.apple.purplebuddy`).
+But the screen showed one frame and then nothing: the window server swapped no more surfaces. For 15
+minutes PineBoard logged `[PBSDisplayManager] Waiting for latches to close... wait complete, timed out`,
+then put the "TV" to sleep for idleness.
+
+Disassembling `-[PBDisplayManager wakeDisplayWithReply:]` showed the cause:
+- It opens two latches, `WakeComplete` and `DisplayIDStable`.
+- It calls `-[SSDisplay setState:2 completion:]` (ATVSystemState.framework).
+- It closes `WakeComplete` only if the completion reports success, and retries twice otherwise.
+- SSDisplay powers the HDMI output through an `IOAVController` (`IOAVControllerWakeDisplay`). The Pi
+  has none, so `_startIOAV` fails, the completion gets an error, and the latch never closes.
+
+libtvpi is now also injected into PineBoard (the kernel's `exec_inject` default names it). It replaces
+`-[SSDisplay setState:completion:]` with a method that calls `completion(YES, nil)`, because the Pi's
+framebuffer is always on.
+
+The framebuffer notification types IOMobileFramebuffer can register, from its `NotifyCallbackFuncs`
+table (useful for MiniIOMobileFramebuffer):
+
+| type | callback |
+|---|---|
+| 0 | `IOMobileFramebufferHotPlugNotifyFunc` |
+| 1 | `IOMobileFramebufferPowerNotifyFunc` |
+| 3 | `FrameInfoNotifyFunc` |
+| 4 | `IOMobileFramebufferCRCNotifyFunc` |
+| 5 | `IOMobileFramebufferVsyncNotifyFunc` |
+| 6 | `NeedSwapNotifyFunc` |
+| 7 | `RelbufinfoNotifyFunc` |
+
+backboardd registers 5 and 6.

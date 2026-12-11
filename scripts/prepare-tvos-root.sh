@@ -6,6 +6,9 @@
 #  - /private/var/keybags/persona.kb: usermanagerd aborts without a persona manifest, and runningboardd,
 #    backboardd and the shell wait on it. An empty version-1 manifest makes it create the defaults.
 #  - com.apple.migration.plist naming this build: otherwise DataMigrator runs as after an update.
+#  - PreBoard's failed-boot count: PineBoard adds one at every launch and clears it only before sleep, so
+#    test boots that are just switched off pile it up, and past a few PreBoard takes the screen with
+#    Recovery Mode (DataMigrator asks for it). Cleared here at every update, with its RecoveryActions.
 #  - Watchdog scales: under QEMU's TCG every app misses FrontBoard's launch watchdog (10 s).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
@@ -46,6 +49,10 @@ done
 "$RPX_ROOT/userland/libtvpi/build.sh" "$RPX_ROOT/build/userland/libtvpi.dylib" >/dev/null
 mkdir -p "$R/usr/local/lib"; cp "$RPX_ROOT/build/userland/libtvpi.dylib" "$R/usr/local/lib/"
 own 0 0 usr/local/lib/libtvpi.dylib
+# PreBoard's failed-boot count and recovery record (see above)
+rm -f "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount" \
+      "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/RecoveryActions"
+
 # Files macOS leaves on a volume it mounted
 rm -rf "$R/.fseventsd" "$R/.Spotlight-V100" "$R/.Trashes" 2>/dev/null || true
 echo "extra ownership: $(wc -l < "$OUT") entries in $OUT"
