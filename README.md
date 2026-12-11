@@ -98,5 +98,5 @@ printf 'set_password vnc tvos\n' | nc -U build/qemu/m.sock      # then: open vnc
 scripts/tv-remote.py                                         # type keys into it from a terminal
                                                              # (SETUP=1: run Setup instead of skipping it)
 ```
-Use VNC, not `QEMU_DISPLAY=cocoa`: a QEMU with a window is throttled by macOS (App Nap) and the boot stalls.
+Use VNC, not `QEMU_DISPLAY=cocoa`: a QEMU with a window stalled early in boot at 0% CPU (likely macOS throttling it, App Nap).
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.
