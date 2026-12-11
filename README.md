@@ -93,8 +93,10 @@ scripts/make-tvos-sd.sh                                      # build/sd/tvos.img
 scripts/boot-tvos.sh "Debugger message" 900                  # build/qemu/serial.log + screen.png
 scripts/update-tvos-sd.sh                                    # re-apply our files to an existing image
 scripts/tv-key.sh right select menu                          # keys for the running tvOS (serial port)
-QEMU_DISPLAY=cocoa scripts/boot-tvos.sh NEVER-MATCH 14400    # interactive: a QEMU window, up to 4 h
-scripts/tv-remote.py                                         # ...and type keys into it from a terminal
+QEMU_EXTRA="-vnc 127.0.0.1:0,password=on" scripts/boot-tvos.sh NEVER-MATCH 14400 &   # interactive, up to 4 h
+printf 'set_password vnc tvos\n' | nc -U build/qemu/m.sock      # then: open vnc://:tvos@127.0.0.1:5900
+scripts/tv-remote.py                                         # type keys into it from a terminal
                                                              # (SETUP=1: run Setup instead of skipping it)
 ```
+Use VNC, not `QEMU_DISPLAY=cocoa`: a QEMU with a window is throttled by macOS (App Nap) and the boot stalls.
 Apple's binaries (IPSW, KDK, the SD image, `build/identity/identity.h`) stay on your machine.
