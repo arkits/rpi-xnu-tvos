@@ -174,6 +174,11 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *
     if (pa + size > PA_LIMIT) {
         return;
     }
+    /* A page-crossing access continues at an unrelated physical page: only
+     * the part inside this 4 KiB page is at pa. */
+    if (((pa & 0xfff) + size) > 0x1000) {
+        size = 0x1000 - (pa & 0xfff);
+    }
     vcpu_t *v = &vc[cpu];
     uint64_t pc = (uintptr_t)ud;
     bool store = qemu_plugin_mem_is_store(info);
