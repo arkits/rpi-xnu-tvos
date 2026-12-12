@@ -50,3 +50,14 @@
  }
  
  static void raspi4b_machine_class_init(ObjectClass *oc, const void *data)
+@@ -116,6 +130,10 @@
+ #else
+     rmc->board_rev = 0xb03115; /* Revision 1.5, 2 Gb RAM */
+ #endif
++    /* rpi-xnu: RPX_RASPI4B_REV=0xc03114 models a 4 GB board (with -m 4G). */
++    if (getenv("RPX_RASPI4B_REV")) {
++        rmc->board_rev = strtoul(getenv("RPX_RASPI4B_REV"), NULL, 0);
++    }
+     raspi_machine_class_common_init(mc, rmc->board_rev);
+     mc->auto_create_sdcard = true;
+     mc->init = raspi4b_machine_init;
