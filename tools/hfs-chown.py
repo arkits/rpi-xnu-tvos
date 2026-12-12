@@ -117,7 +117,7 @@ def main():
             p = p[2:] if p.startswith('./') else p.lstrip('/')
             want[norm(p.rstrip('/'))] = (int(u), int(g))
 
-    f = open(image, 'r+b')
+    f = open(image, 'rb' if ('--dump' in opts or dry) else 'r+b')
     f.seek(1024); vh = f.read(512)
     sig = vh[0:2]
     if sig not in (b'H+', b'HX'):
@@ -130,7 +130,7 @@ def main():
     cat = BTree(Fork(f, blksz, vh[272:352], 4, overflow))
 
     # Pass 1: CNID -> (parent, name), and where each record lives.
-    names, recs = {}, []
+    names, recs, links, inodes = {}, [], {}, {}
     for node, data, offs in cat.leaves():
         for o in offs:
             klen = u16(data, o)
@@ -143,6 +143,10 @@ def main():
                 cnid = u32(data, rec + 8)
                 names[cnid] = (parent, name.replace(':', '/') if False else name)
                 recs.append((node, rec, cnid))
+                if rtype == 2 and data[rec + 48:rec + 56] == b'hlnkhfs+':
+                    links[cnid] = u32(data, rec + 44)      # hard link -> its iNode number
+                if name.startswith('iNode') and name[5:].isdigit():
+                    inodes[(parent, int(name[5:]))] = cnid
 
     def path(cnid):
         parts = []
@@ -152,20 +156,50 @@ def main():
             cnid = parent
         return '/'.join(reversed(parts))
 
+    # A hard link's owner lives on its iNode file in the private directory, whose number differs
+    # between volumes: read and write owners through the link's own path instead.
+    privdirs = {par for (par, _) in inodes}
+    target = {}
+    for c, n in links.items():
+        for par in privdirs:
+            if (par, n) in inodes: target[c] = inodes[(par, n)]
+    hidden = set(target.values())
+    owner = {}
     by_node = {}
     for node, rec, cnid in recs:
         by_node.setdefault(node, []).append((rec, cnid))
 
+    if '--dump' in opts:
+        # Print a manifest of every record not owned by 0:0, for copying
+        # owners onto another image (mounts without root hide them).
+        dumped = 0
+        for node, data, offs in cat.leaves():
+            for rec, cnid in by_node.get(node, []):
+                owner[cnid] = (u32(data, rec + 32), u32(data, rec + 36))
+        for cnid, (uid, gid) in owner.items():
+            if cnid in hidden: continue
+            uid, gid = owner.get(target.get(cnid), (uid, gid))
+            if (uid, gid) != (0, 0):
+                print(f'{uid} {gid} ./{path(cnid)}'); dumped += 1
+        f.close()
+        print(f'{dumped} non-root records', file=sys.stderr)
+        return
+
+    # owners by CNID; a manifest entry for a hard link sets its iNode
     changed = matched = 0
     seen = set()
+    for cnid in names:
+        p = norm(path(cnid))
+        if p in want:
+            owner[target.get(cnid, cnid)] = want[p]; matched += 1; seen.add(p)
     for node, data, offs in cat.leaves():
         dirty = False
         for rec, cnid in by_node.get(node, []):
-            p = norm(path(cnid))
-            if keep and p not in want:
+            if cnid in links:      # a link record's "owner" fields hold its link-chain IDs
                 continue
-            uid, gid = want.get(p, default)
-            if p in want: matched += 1; seen.add(p)
+            if keep and cnid not in owner:
+                continue
+            uid, gid = owner.get(cnid, default)
             if (u32(data, rec + 32), u32(data, rec + 36)) != (uid, gid):
                 struct.pack_into('>II', data, rec + 32, uid, gid)
                 dirty = True; changed += 1

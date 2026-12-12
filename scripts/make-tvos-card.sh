@@ -19,12 +19,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. the source, read-only, with its real owners visible
-SD_=$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage "$SRC" | awk '{print $1}' | head -1)
-mount -t hfs -o rdonly "$SD_" "$SRCMNT"
-diskutil enableOwnership "$SRCMNT" >/dev/null 2>&1 || true
-(cd "$SRCMNT" && find . \( ! -user 0 -o ! -group 0 \) -print0 | xargs -0 stat -f '%u %g %N') > "$S/card-owners.txt"
-echo "owners: $(wc -l < "$S/card-owners.txt") entries that aren't root:wheel"
+# 1. the source. A writable attach + diskutil mount replays the journal QEMU left dirty (a read-only
+# mount is refused). Mounts hide owners without root, so they are read from the catalog afterwards.
+SD_=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$SRC" | awk '{print $1}' | head -1)
+diskutil mount -mountPoint "$SRCMNT" "$SD_" >/dev/null
 
 # 2. the destination: blank, case-sensitive journaled HFS+, no partition map (as tvos.img)
 rm -f "$DST"; mkfile -n "$SIZE" "$DST"
@@ -33,8 +31,26 @@ newfs_hfs -J -s -v tvOS "$DD_" >/dev/null
 diskutil mount -mountPoint "$DSTMNT" "$DD_" >/dev/null
 
 # 3. the copy (files are already decompressed in tvos.img)
-ditto --nopreserveHFSCompression --noacl "$SRCMNT/" "$DSTMNT/"
+# tvOS made some folders mode 000 (container Library dirs, DumpPanic/Keys): open them for the copy,
+# then put the modes back on both sides. Sockets are runtime leftovers and are skipped.
+python3 - "$SRCMNT" > "$S/card-modes.txt" <<'PY'
+import os, stat, sys
+root = sys.argv[1]
+for d, dirs, files in os.walk(root):          # top-down: open each directory before walking into it
+    for n in dirs + files:
+        p = os.path.join(d, n); st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode): continue
+        need = 0o500 if stat.S_ISDIR(st.st_mode) else 0o400
+        if st.st_mode & need != need:
+            print('%o %s' % (stat.S_IMODE(st.st_mode), os.path.relpath(p, root)))
+            os.chmod(p, stat.S_IMODE(st.st_mode) | need)
+PY
+ditto --nopreserveHFSCompression "$SRCMNT/" "$DSTMNT/" 2>&1 | grep -v 'Operation not supported on socket' || true
+tail -r "$S/card-modes.txt" | while read -r m p; do chmod "$m" "$SRCMNT/$p" "$DSTMNT/$p"; done
+echo "modes restored on $(wc -l < "$S/card-modes.txt") locked entries"
 echo "copied: $(du -sh "$DSTMNT" | cut -f1)"
+diskutil unmount "$SRCMNT" >/dev/null; hdiutil detach "$SD_" >/dev/null; SD_=
+python3 "$RPX_ROOT/tools/hfs-chown.py" "$SRC" --dump > "$S/card-owners.txt"
 
 # 4. ownership, written into the unmounted copy's catalog
 diskutil unmount "$DSTMNT" >/dev/null; hdiutil detach "$DD_" >/dev/null; DD_=
