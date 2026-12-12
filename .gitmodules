@@ -1,0 +1,4 @@
+[submodule "src/xnu-on-pi"]
+	path = src/xnu-on-pi
+	url = https://github.com/arkits/xnu-on-pi.git
+	branch = rpi4-tvos

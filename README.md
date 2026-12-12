@@ -79,9 +79,9 @@ tools/hfs-chown.py              rewrite file owners inside an HFS+ image offline
 tools/trim-jobs.py              drop launchd jobs for hardware we don't have
 tools/mkidentity-tv.py          device identity for the loader, from the IPSW DeviceTree
 docs/TVOS-BRINGUP.md            tvOS bring-up notebook: every blocker and its fix
-src/xnu-on-pi/      superproject, arkits/xnu-on-pi branch rpi4-tvos (our loader changes);
-                    its xnu submodule is arkits/xnu branch rpi4-tvos
-src/twilight-xnu/   reference: tvOS on Mi Box (read-only)
+src/xnu-on-pi/      submodule: arkits/xnu-on-pi branch rpi4-tvos (our loader changes);
+                    its xnu submodule is arkits/xnu branch rpi4-tvos (see Repositories)
+src/twilight-xnu/   reference: tvOS on Mi Box (read-only, not a submodule)
 deps/               KDK 26.5, Swift snapshot toolchain, tvOS IPSW (not in git; Apple
                     binaries stay local and are not redistributed)
 ```
@@ -93,13 +93,33 @@ deps/               KDK 26.5, Swift snapshot toolchain, tvOS IPSW (not in git; A
   (`pkgutil --expand-full`; no install or sudo needed).
 - `deps/swift-toolchain`: swift.org `DEVELOPMENT-SNAPSHOT-2026-08-30-a`, unpacked from its
   notarized package. Needed for the Embedded Swift loader.
-- `src/xnu-on-pi` cloned with submodules and **full history** (the source-lock check verifies
-  tag ancestry). The loader and kernel changes are on branch `rpi4-tvos` of the forks
-  [arkits/xnu-on-pi](https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos) and
-  [arkits/xnu](https://github.com/arkits/xnu/tree/rpi4-tvos):
+- This repository with its submodules, at **full history** (no `--depth`: the source-lock check verifies tag
+  ancestry). `src/xnu-on-pi` is a submodule, and it brings the kernel and the rest of the sources as its own:
   ```sh
-  git clone -b rpi4-tvos --recurse-submodules https://github.com/arkits/xnu-on-pi.git src/xnu-on-pi
+  git clone --recurse-submodules https://github.com/arkits/rpi-xnu-tvos.git rpi-xnu
+  # or, in a checkout made without it:
+  git submodule update --init --recursive
   ```
+  The submodules are left on a detached commit. Before committing in one, check out its branch
+  (`git -C src/xnu-on-pi checkout rpi4-tvos`, the same in `src/xnu-on-pi/xnu`).
+
+## Repositories
+
+| Repository | Branch | What it is |
+| --- | --- | --- |
+| [arkits/rpi-xnu-tvos](https://github.com/arkits/rpi-xnu-tvos) | `main` | this one: scripts, tools, libtvpi, HelloTV, docs |
+| [arkits/xnu-on-pi](https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos) | `rpi4-tvos` | submodule `src/xnu-on-pi`: the build superproject and the Embedded Swift loader, with our changes |
+| [arkits/xnu](https://github.com/arkits/xnu/tree/rpi4-tvos) | `rpi4-tvos` | submodule `src/xnu-on-pi/xnu`: the kernel, with the BCM2711, tvOS and QEMU work |
+
+They are forks of [tansanrao/xnu-on-pi](https://github.com/tansanrao/xnu-on-pi) and
+[tansanrao/xnu](https://github.com/tansanrao/xnu), which the other submodules of xnu-on-pi also come from (Libc,
+dyld, launchd and the rest, many of them on tansanrao's `xnu-on-pi` branches).
+
+Read for reference, not needed to build (clone them into `src/` if you want them next to the rest):
+- [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel): HakiOS, where the kernel
+  stand-ins (AMFI, Sandbox, IOSurface and others) come from.
+- [dvg987/twilight-xnu](https://github.com/dvg987/twilight-xnu) and
+  [dvg987/xnu-kernel-twilight](https://github.com/dvg987/xnu-kernel-twilight): tvOS on a Mi Box.
 
 ## Build and run
 ```sh
