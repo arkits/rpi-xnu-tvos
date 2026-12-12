@@ -39,8 +39,14 @@ put(os.path.join(P, 'com.apple.migration.plist'),
     {'LastSystemVersion': build, 'DMLastMigrationResults': {'success': True, 'buildVersion': build}})
 watchdogs = {'FBDisableWatchdog': True, 'BKNoWatchdogs': True, 'FBLaunchWatchdogScale': 20,
              'FBLaunchWatchdogExtensionScale': 20, 'FBLaunchWatchdogResumeScale': 20}
-for domain in ('com.apple.frontboard', 'com.apple.springboard', 'com.apple.backboardd', 'com.apple.PineBoard'):
+for domain in ('com.apple.frontboard', 'com.apple.springboard', 'com.apple.backboardd'):
     put(os.path.join(P, domain + '.plist'), watchdogs)
+# Home screen apps: PineBoard (PBAppInfoPolicy) shows a system app only if it is in the "programming guide" it
+# downloads from Apple, unless the app is exempt (Photos, Settings, Computers). With no network or Apple ID the
+# guide never comes, so only those were shown. EnforceProvisioningOnSystemApps NO turns the check off;
+# TVAppEnabledOverride exempts the TV app too.
+put(os.path.join(P, 'com.apple.PineBoard.plist'),
+    dict(watchdogs, EnforceProvisioningOnSystemApps=False, TVAppEnabledOverride=True))
 put(os.path.join(P, 'com.apple.coremedia.plist'), {'wirelessdisplay_max_count': 0})
 buddy = os.path.join(P, 'com.apple.purplebuddy.plist')
 if setup:
@@ -73,6 +79,13 @@ done
 "$RPX_ROOT/userland/libtvpi/build.sh" "$RPX_ROOT/build/userland/libtvpi.dylib" >/dev/null
 mkdir -p "$R/usr/local/lib"; cp "$RPX_ROOT/build/userland/libtvpi.dylib" "$R/usr/local/lib/"
 own 0 0 usr/local/lib/libtvpi.dylib
+# HelloTV.app: an app of our own (userland/hello), in /Applications beside Apple's. HELLO=0 leaves it out.
+rm -rf "$R/Applications/HelloTV.app"
+if [ "${HELLO:-1}" = 1 ]; then
+  "$RPX_ROOT/userland/hello/build.sh" "$RPX_ROOT/build/userland/HelloTV.app" >/dev/null 2>&1
+  cp -R "$RPX_ROOT/build/userland/HelloTV.app" "$R/Applications/"
+  (cd "$R" && find Applications/HelloTV.app) | while read -r f; do own 0 0 "$f"; done
+fi
 # PreBoard's failed-boot count and recovery record (see above)
 rm -f "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount" \
       "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/RecoveryActions"
@@ -86,6 +99,27 @@ if [ "${BT_AUDIO:-0}" = 1 ]; then
 elif [ -d "$HAL/HAL/BTAudioHALPlugin.driver" ]; then
   mkdir -p "$HAL/HAL.disabled"; mv "$HAL/HAL/BTAudioHALPlugin.driver" "$HAL/HAL.disabled/"
 fi
+
+# LaunchServices' database, if an earlier boot saved one with only the apps that need no data container (7 of the
+# 54 in /Applications: the Home screen then had Photos and Settings only). lsd asked MobileInstallation for each
+# app's data container per persona, and with no personas on this kernel none was made, so the others were dropped
+# without an error; libtvpi now tells lsd and installd the device has no personas (docs/TVOS-BRINGUP.md, 23). A
+# store without the Music app is such a one: it is removed, and lsd rebuilds it at the next boot (a few seconds).
+# So is one without HelloTV when HelloTV is installed: lsd doesn't notice a new app in /Applications by itself.
+for meta in "$R"/private/var/containers/Data/System/*/.com.apple.mobile_container_manager.metadata.plist; do
+  [ "$(plutil -extract MCMMetadataIdentifier raw "$meta" 2>/dev/null)" = com.apple.lsd ] || continue
+  C=$(dirname "$meta")/Library/Caches
+  # mode 000 on the device, and macOS honours it here: the parent first, in its own chmod, then Caches
+  chmod u+rwx "$(dirname "$C")" && chmod u+rwx "$C" || continue
+  stale() {
+    ! grep -q -a 'com.apple.TVMusic' "$C"/com.apple.LaunchServices-*.csstore && return 0
+    [ -d "$R/Applications/HelloTV.app" ] && ! grep -q -a 'org.rpi-xnu.HelloTV' "$C"/com.apple.LaunchServices-*.csstore
+  }
+  if ls "$C"/com.apple.LaunchServices-*.csstore >/dev/null 2>&1 && stale; then
+    rm -f "$C"/*com.apple.LaunchServices-*.csstore && echo "LaunchServices database without the Home screen apps removed: lsd rebuilds it"
+  fi
+  chmod 000 "$C" "$(dirname "$C")"
+done
 
 # Files macOS leaves on a volume it mounted
 rm -rf "$R/.fseventsd" "$R/.Spotlight-V100" "$R/.Trashes" 2>/dev/null || true

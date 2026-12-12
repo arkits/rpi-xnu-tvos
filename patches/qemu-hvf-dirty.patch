@@ -1,0 +1,18 @@
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2425,7 +2425,14 @@
+                 assert(!mr->readonly);
+ 
+                 if (memory_region_get_dirty_log_mask(mr)) {
+-                    memory_region_set_dirty(mr, xlat, page_size);
++                    /*
++                     * rpi-xnu: the page that holds xlat, not page_size bytes from xlat. Those ran past the end
++                     * of RAM on a write to its last page (the raspi4b framebuffer is there), into a dirty bitmap
++                     * block that doesn't exist: a SIGSEGV in bitmap_set_atomic.
++                     */
++                    hwaddr off = xlat & page_mask;
++                    memory_region_set_dirty(mr, off,
++                                            MIN(page_size, memory_region_size(mr) - off));
+                     hvf_unprotect_dirty_range(ipa_page, page_size);
+                 }
+ 

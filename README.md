@@ -41,8 +41,21 @@ for the research, the findings and the phased plan.
     (Hypervisor.framework), with a QEMU built by `scripts/build-qemu.sh` whose SD controller offers DMA: the Home
     screen app is up 94 s after QEMU starts, moving the focus runs at 57-60 frames a second, and a key reaches the
     screen in about 175 ms (section 18).
-  - **Networking** under QEMU: a virtio-net card in a slot the patched QEMU adds, `en0` in the kernel
-    (`bsd/dev/arm/tvpi_vnet.c`), and configd told about it, so DNS, NTP and HTTPS to Apple work (section 19).
+  - **Networking** under QEMU (`NET=1 scripts/boot-tvos.sh`): a virtio-net card in a slot the patched QEMU adds,
+    `en0` in the kernel (`bsd/dev/arm/tvpi_vnet.c`), and configd told about it, so DNS, NTP and HTTPS to Apple work
+    (section 19).
+  - **All 11 Home screen apps** of the 23L243 IPSW (TV, Arcade, Photos, FaceTime, Music, Fitness, App Store,
+    Podcasts, Search, Computers, Settings), up from 2. LaunchServices had registered only the 7 apps that need no data
+    container (section 23). Settings, Photos, Fitness (both at their Apple Account sign-in) and Computers open. The
+    store apps (TV, Arcade, Music, App Store) launch and wait for ever on FairPlay, which has no hardware here.
+    FaceTime closes itself: it needs a nearby iPhone as its camera.
+
+    ![tvOS Home screen with its 11 apps](docs/tvos-home-apps.png)
+  - **An app of our own**: `userland/hello` (HelloTV), a UIKit app built with the Xcode tvOS SDK and ad-hoc signed, is
+    installed by `update-tvos-sd.sh` and opens from the Home screen (section 24):
+
+    ![HelloTV on the Home screen](docs/tvos-hello-home.png)
+    ![HelloTV running](docs/tvos-hello-app.png)
   - **Real Pi 4 boot drive**: `scripts/make-pi4-usb.sh /Volumes/NAME` writes the firmware, a console loader and a
     tvOS-from-SD loader onto a FAT32 stick. Untested on hardware (section 22).
   - Setup (`SETUP=1`) stops at its black Hello screen waiting for a Bluetooth remote (section 20).

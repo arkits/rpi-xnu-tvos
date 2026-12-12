@@ -5,7 +5,7 @@
 # Interactive instead: nc -U build/qemu/serial.sock, then arrows / Return / Esc / h / space.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
-SOCK=$RPX_ROOT/build/qemu/serial.sock
+SOCK=${QEMU_OUT:-$RPX_ROOT/build/qemu}/serial.sock   # QEMU_OUT: as given to boot-tvos.sh
 [ -S "$SOCK" ] || { echo "no $SOCK: is QEMU running (scripts/boot-tvos.sh)?"; exit 1; }
 send() { printf "$1" | nc -U -w 1 "$SOCK" >/dev/null 2>&1 || true; sleep 0.4; }
 for key in "$@"; do

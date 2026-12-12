@@ -529,3 +529,92 @@ the PL011 behave as in QEMU, but these are the parts to watch:
 - EMMC2's clock;
 - the UART clock left by the firmware.
 
+
+## 23. The Home screen apps
+
+The Home screen showed Photos and Settings only. HeadBoard's default layout
+(`HeadBoardHome.framework/DefaultOrder.plist`) names 13 apps. TVMovies and TVShows aren't in the 23L243 IPSW, which
+leaves 11. All 11 are there now.
+
+**LaunchServices knew 7 of the 54 apps in /Applications.** lsd builds its database through InstalledContentLibrary:
+`MIFilesystemScanner`, then `-[MILaunchServicesDatabaseGatherer scanExecutableBundle:...]`, then
+`+entryForBundle:inContainer:forPersona:withError:`. For an app that needs a data container, that asks
+`-[MIDaemonConfiguration deviceHasPersonas]`. The answer is YES, so containers are made only for the personas that
+`MIUserManagement` reports. This kernel has none, so every such app got nil, and no error: "Scanned 5 apps in
+/Applications". The 7 that remained (HeadBoard, PineBoard, PreBoard, TVDisplayAssistant, TVPhotos, TVSettings,
+purplebuddy) need no container.
+- **Fix: libtvpi answers `deviceHasPersonas` with NO in lsd and installd.** installd is now in the kernel's
+  `EXEC_INJECT_DEFAULT`. lsd then registers 54 apps.
+- lsd keeps its database in its system container, at `Library/Caches/{,SystemDataOnly-}com.apple.LaunchServices-*.csstore`.
+  The directories are mode 000, and macOS enforces that on the mounted image too: chmod `Library`, then `Caches`.
+  `prepare-tvos-root.sh` removes a saved database that lacks the Music app, and lsd rebuilds it at the next boot in a
+  few seconds under HVF.
+
+**PineBoard's own filters** (`PBAppInfoController`: shown means `isEnabled && !isHidden`):
+- `-[PBAppInfoPolicy isApplicationEnabled:reasons:]` enables only the apps that Apple's provisioning list
+  (`PBProgrammingGuide`, downloaded) names, apart from Settings, Photos, Computers and Xcode Previews.
+  `EnforceProvisioningOnSystemApps=NO` in com.apple.PineBoard turns that off. `TVAppEnabledOverride=YES` enables the
+  TV app. `prepare-tvos-root.sh` writes both.
+- `_queue_updateNotSupportedApplications` drops FaceTime on an Apple TV HD, which is the identity used here
+  (AppleTV5,3). libtvpi takes it back out of `_queue_notSupportedBundleIdentifiers`.
+- `TVPI_APPS_TRACE=1` (with `exec_env=PineBoard:...`) logs each app's enabled and hidden flags and their reasons.
+  After 60 s it also logs what LaunchServices and FrontBoard list.
+
+**What the apps do** (HVF, `NET=1`; offline, PineBoard refuses most of them with "You're not connected to the
+Internet"):
+
+| App | Result |
+| --- | --- |
+| Settings | works |
+| Photos, Fitness | the iCloud "Sign In" screen |
+| Computers | "Connection Error" (Home Sharing needs an Apple Account) |
+| App Store, TV, Arcade, Music | a spinner, forever |
+| Podcasts, Search | a black screen (not looked at; probably the same as the store apps) |
+| FaceTime | goes back to the Home screen at once |
+
+- **The store apps wait on FairPlay.** A stack sample (`ustacks=AppStore ustacks_at=240`) shows the App Store's
+  worker thread in a MIG call (id 1203) from AppleMediaServicesKitInternal's obfuscated FairPlay code. The call never
+  gets a reply, and the App Store makes no network requests at all. fairplayd needs Apple's FairPlay hardware.
+  `MiniFairPlay` has nothing behind it, so this is where those apps stop.
+- **FaceTime** on tvOS only picks an iPhone or iPad as the camera (Continuity Camera). Its log says
+  "AVContinuityDevicePickerViewController is not available for this hardware", and DeviceDiscoveryUI's people picker
+  says the same. Then the app goes to the background. With no Bluetooth or AWDL, there's no camera to find anyway.
+- An app's log reaches the console with
+  `exec_env=NAME:DYLD_INSERT_LIBRARIES=/usr/local/lib/libtvpi.dylib;OS_ACTIVITY_DT_MODE=YES`. libtvpi points a
+  stderr that goes to /dev/null at /dev/console. Apps started by RunningBoard have no stderr otherwise.
+
+**Two QEMU problems along the way:**
+- Under HVF, QEMU crashed (SIGSEGV in `bitmap_set_atomic`) when an app was opened. A write fault on RAM with dirty
+  logging marked `page_size` bytes from the faulting address rather than from the start of its page. Next to the end
+  of RAM, where raspi4b keeps the framebuffer, that ran into a dirty-bitmap block that doesn't exist.
+  `patches/qemu-hvf-dirty.patch` fixes it; `build-qemu.sh` applies it.
+- `qemu-run.sh` sent `screendump` and `quit` to its monitor socket even after its QEMU had gone. By then the socket
+  could belong to the next QEMU in the same output directory, which then quit a few seconds into boot.
+
+`boot-tvos.sh` now also takes `TVOS_IMG` (another image, such as an APFS clone made with `cp -c`) and `QEMU_OUT`
+(another output directory), so a second QEMU can run next to the first.
+
+## 24. An app of our own: HelloTV
+
+`userland/hello` holds a tvOS app: Objective-C and UIKit with the scene lifecycle, built with the Xcode tvOS SDK. It
+shows "Hello, world" and a button that counts its presses. `prepare-tvos-root.sh` builds it with
+`userland/hello/build.sh` and copies it to `/Applications/HelloTV.app` (`HELLO=0` leaves it out), so
+`update-tvos-sd.sh` installs it. It is on the Home screen, in first place, with its icon and Top Shelf image. It
+opens, takes focus and the select key, and Home returns from it.
+
+What it took, besides the persona fix of section 23 (which any app with a data container needs):
+- **Signing:** ad hoc (`codesign -s -`), as for libtvpi. The kernel's AMFI stand-in takes ad-hoc code as platform
+  code, so it needs no provisioning profile and no entitlements.
+- **Being shown:** a bundle ID outside `com.apple` is enabled once `EnforceProvisioningOnSystemApps` is off. An app
+  that isn't in `DefaultOrder.plist` goes to the front of the Home screen.
+- **The icon:** tvOS takes a layered image stack, not a PNG. `make-icon.swift` draws the layers (a gradient and "Hi")
+  and the Top Shelf images. `build.sh` lays out the `.brandassets` catalog, and `actool` compiles `Assets.car` and
+  the `CFBundleIcons` keys of `Info.plist`.
+- **LaunchServices:** lsd doesn't notice a new app in `/Applications`. `prepare-tvos-root.sh` also removes a saved
+  database without HelloTV's bundle ID (`org.rpi-xnu.HelloTV`), and lsd registers 55 apps at the next boot.
+- **Its log:** `exec_env=HelloTV:DYLD_INSERT_LIBRARIES=/usr/local/lib/libtvpi.dylib;OS_ACTIVITY_DT_MODE=YES` puts
+  its `NSLog` lines on the serial console.
+
+Another app goes the same way: a directory like `userland/hello` and a copy in `prepare-tvos-root.sh`, with its
+bundle ID added to the LaunchServices check. Apps installed the App Store way (installd, `/var/containers/Bundle`)
+were not tried.

@@ -49,6 +49,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <dirent.h>
+#include <sys/attr.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <os/lock.h>
@@ -581,6 +583,69 @@ container_manager_fixes(void)
 	return replace_class_method("MCMUserIdentityCache", "personasAreSupported", (IMP)no);
 }
 
+/* ---- installd ---------------------------------------------------------------------------------- */
+
+/* TVPI_APPS_TRACE: why installd (or lsd, with the same code) leaves an app out of what LaunchServices gets */
+static BOOL (*orig_scan_bundle)(id, SEL, id, id, id, NSError **);
+static int scan_traced;
+
+static BOOL
+traced_scan_bundle(id self, SEL selector, id bundle, id container, id persona, NSError **error)
+{
+	NSError *e = nil;
+	BOOL ok = orig_scan_bundle(self, selector, bundle, container, persona, &e);
+
+	if (error != NULL) {
+		*error = e;
+	}
+	{
+		NSString *ident = [bundle respondsToSelector:@selector(identifier)] ? [bundle performSelector:@selector(identifier)] : @"?";
+		fprintf(stderr, "libtvpi: apps: %s scan %s: %s %s\n", getprogname(), ident.UTF8String, ok ? "ok" : "FAILED",
+		    ok ? "" : e.description.UTF8String);
+	}
+	return ok;
+}
+
+static id (*orig_create_container)(id, SEL, id, id, NSError **);
+
+static id
+traced_create_container(id self, SEL selector, id bundle, id persona, NSError **error)
+{
+	NSError *e = nil;
+	id c = orig_create_container(self, selector, bundle, persona, &e);
+
+	if (error != NULL) {
+		*error = e;
+	}
+	if (c == nil) {
+		NSString *ident = [bundle respondsToSelector:@selector(identifier)] ? [bundle performSelector:@selector(identifier)] : @"?";
+		fprintf(stderr, "libtvpi: apps: %s: no data container for %s (persona %s): %s\n", getprogname(), ident.UTF8String,
+		    [persona description].UTF8String, e.description.UTF8String);
+	}
+	return c;
+}
+
+static int
+trace_app_scan(const char *class_name)
+{
+	Class c = objc_getClass(class_name);
+	Method m = c ? class_getInstanceMethod(c, sel_registerName("scanExecutableBundle:inContainer:forPersona:withError:")) : NULL;
+
+	if (m == NULL) {
+		return 0;
+	}
+	if (!scan_traced++) {
+		orig_scan_bundle = (void *)method_setImplementation(m, (IMP)traced_scan_bundle);
+		Method cm = class_getClassMethod(objc_getClass("MILaunchServicesDatabaseGatherer"),
+		    sel_registerName("_createDataContainerAndSetDataProtectionForBundle:forPersona:error:"));
+		if (cm != NULL) {
+			orig_create_container = (void *)method_setImplementation(cm, (IMP)traced_create_container);
+		}
+		fprintf(stderr, "libtvpi: %s: app scan traced (%s)\n", getprogname(), class_name);
+	}
+	return 1;
+}
+
 /* ---- lsd ------------------------------------------------------------------------------------------- */
 
 /*
@@ -603,7 +668,28 @@ no_persona_update(__unused id self, __unused SEL selector)
 static int
 lsd_fixes(void)
 {
-	return replace_instance_method("_LSPersonaDatabase", "updatePersonasInDatabase", (IMP)no_persona_update);
+	static int persona_done, no_personas_done;
+	int scan_done;
+
+	if (!persona_done) {
+		persona_done = replace_instance_method("_LSPersonaDatabase", "updatePersonasInDatabase", (IMP)no_persona_update);
+	}
+	if (!no_personas_done) {
+		no_personas_done = replace_instance_method("MIDaemonConfiguration", "deviceHasPersonas", (IMP)no);
+	}
+	scan_done = getenv("TVPI_APPS_TRACE") == NULL || trace_app_scan("MILaunchServicesDatabaseGatherer");
+	return persona_done && no_personas_done && scan_done;
+}
+
+static int
+installd_fixes(void)
+{
+	static int no_personas_done;
+
+	if (!no_personas_done) {
+		no_personas_done = replace_instance_method("MIDaemonConfiguration", "deviceHasPersonas", (IMP)no);
+	}
+	return no_personas_done && (getenv("TVPI_APPS_TRACE") == NULL || trace_app_scan("MIReferenceAwareLSDatabaseGatherer"));
 }
 
 /* ---- PineBoard ---------------------------------------------------------------------------------- */
@@ -624,9 +710,153 @@ display_set_state(__unused id self, __unused SEL selector, long long state, void
 	}
 }
 
+/*
+ * TVPI_APPS_TRACE: PBAppInfoPolicy's verdict on each app, once per app and verdict -- why an app is or isn't on
+ * the Home screen. reasons is a bit mask of why it is disabled (0 when enabled).
+ */
+static BOOL (*orig_app_enabled)(id, SEL, id, unsigned long long *);
+static BOOL (*orig_app_hidden)(id, SEL, id);
+
+static void
+trace_app(id info, const char *what, BOOL verdict, unsigned long long reasons)
+{
+	static NSMutableSet *seen;
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	NSString *bundle = [info respondsToSelector:@selector(bundleIdentifier)] ? [info bundleIdentifier] : @"?";
+	NSString *key = [NSString stringWithFormat:@"%@ %s %d %llx", bundle, what, verdict, reasons];
+	BOOL first;
+
+	os_unfair_lock_lock(&lock);
+	if (seen == nil) {
+		seen = [NSMutableSet set];
+	}
+	first = ![seen containsObject:key];
+	[seen addObject:key];
+	os_unfair_lock_unlock(&lock);
+	if (first) {
+		fprintf(stderr, "libtvpi: apps: %s %s=%d reasons=0x%llx\n", bundle.UTF8String, what, verdict, reasons);
+	}
+}
+
+static BOOL
+traced_app_enabled(id self, SEL selector, id info, unsigned long long *reasons)
+{
+	unsigned long long r = 0;
+	BOOL enabled = orig_app_enabled(self, selector, info, &r);
+
+	if (reasons != NULL) {
+		*reasons = r;
+	}
+	trace_app(info, "enabled", enabled, r);
+	return enabled;
+}
+
+static BOOL
+traced_app_hidden(id self, SEL selector, id info)
+{
+	BOOL hidden = orig_app_hidden(self, selector, info);
+
+	trace_app(info, "hidden", hidden, 0);
+	return hidden;
+}
+
+/*
+ * -[PBAppInfoPolicy _queue_updateNotSupportedApplications] fills _queue_notSupportedBundleIdentifiers, the apps the
+ * Home screen leaves out on this model. FaceTime is there for the identity we boot as, Apple TV HD (AppleTV5,3: a
+ * product type check and the MobileGestalt answer s8TgWYc7BjtSNbtuycqauw), where Apple doesn't offer it. The Pi
+ * isn't that hardware: FaceTime is taken off the list after each update.
+ */
+static void (*orig_update_not_supported)(id, SEL);
+
+static void
+update_not_supported_but_facetime(id self, SEL selector)
+{
+	Ivar iv = class_getInstanceVariable(object_getClass(self), "_queue_notSupportedBundleIdentifiers");
+	NSMutableSet *set;
+
+	orig_update_not_supported(self, selector);
+	if (iv == NULL) {
+		return;
+	}
+	set = [object_getIvar(self, iv) mutableCopy];
+	if ([set containsObject:@"com.apple.facetime"]) {
+		[set removeObject:@"com.apple.facetime"];
+		object_setIvar(self, iv, [set copy]);       /* the ivar is strong (ARC): the old set is released */
+		fprintf(stderr, "libtvpi: PineBoard: FaceTime allowed on the Home screen\n");
+	}
+}
+
 static int
 pineboard_fixes(void)
 {
+	Class policy_class = objc_getClass("PBAppInfoPolicy");
+	Method ns = policy_class ? class_getInstanceMethod(policy_class, sel_registerName("_queue_updateNotSupportedApplications")) : NULL;
+
+	if (ns != NULL && orig_update_not_supported == NULL) {
+		orig_update_not_supported = (void *)method_setImplementation(ns, (IMP)update_not_supported_but_facetime);
+	}
+	if (getenv("TVPI_APPS_TRACE") != NULL) {
+		Class policy = objc_getClass("PBAppInfoPolicy");
+		Method m;
+
+		if (policy != Nil && (m = class_getInstanceMethod(policy, sel_registerName("isApplicationEnabled:reasons:")))) {
+			orig_app_enabled = (void *)method_setImplementation(m, (IMP)traced_app_enabled);
+		}
+		if (policy != Nil && (m = class_getInstanceMethod(policy, sel_registerName("isApplicationHidden:")))) {
+			orig_app_hidden = (void *)method_setImplementation(m, (IMP)traced_app_hidden);
+		}
+		fprintf(stderr, "libtvpi: PineBoard: app policy traced\n");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+			Class ws = objc_getClass("LSApplicationWorkspace");
+			id w = [ws performSelector:@selector(defaultWorkspace)];
+			NSArray *ls = [w performSelector:@selector(allInstalledApplications)];
+			NSMutableArray *ids = [NSMutableArray array];
+			for (id p in ls) {
+				[ids addObject:[p performSelector:@selector(bundleIdentifier)] ?: @"?"];
+			}
+			fprintf(stderr, "libtvpi: apps: LaunchServices has %lu: %s\n", (unsigned long)ids.count,
+			    [[ids componentsJoinedByString:@" "] UTF8String]);
+			/* /Applications, listed three ways: readdir, NSFileManager, getattrlistbulk */
+			{
+				int n_readdir = 0, n_bulk = 0, calls = 0;
+				DIR *d = opendir("/Applications");
+				struct dirent *e;
+				while (d != NULL && (e = readdir(d)) != NULL) {
+					n_readdir++;
+				}
+				if (d != NULL) {
+					closedir(d);
+				}
+				NSArray *fm = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/Applications" error:NULL];
+				int fd = open("/Applications", O_RDONLY | O_DIRECTORY);
+				struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+					.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE };
+				static char buf[16384];
+				int r;
+				while (fd >= 0 && (r = getattrlistbulk(fd, &al, buf, sizeof(buf), 0)) > 0) {
+					n_bulk += r;
+					calls++;
+				}
+				fprintf(stderr, "libtvpi: apps: /Applications: readdir %d, NSFileManager %lu, getattrlistbulk %d in %d calls (last %d, errno %d)\n",
+				    n_readdir, (unsigned long)fm.count, n_bulk, calls, fd >= 0 ? r : -2, errno);
+				if (fd >= 0) {
+					close(fd);
+				}
+			}
+			Class lib = objc_getClass("FBSApplicationLibrary");
+			if (lib != Nil && [lib respondsToSelector:@selector(sharedInstance)]) {
+				id l = [lib performSelector:@selector(sharedInstance)];
+				NSArray *fb = [l respondsToSelector:@selector(allInstalledApplications)] ?
+				    [l performSelector:@selector(allInstalledApplications)] : nil;
+				NSMutableArray *fids = [NSMutableArray array];
+				for (id p in fb) {
+					[fids addObject:[p performSelector:@selector(bundleIdentifier)] ?: @"?"];
+				}
+				fprintf(stderr, "libtvpi: apps: FBSApplicationLibrary has %lu: %s\n", (unsigned long)fids.count,
+				    [[fids componentsJoinedByString:@" "] UTF8String]);
+			}
+		});
+	}
 	return replace_instance_method("SSDisplay", "setState:completion:", (IMP)display_set_state);
 }
 
@@ -740,6 +970,8 @@ libtvpi_init(void)
 		apply_fixes(pineboard_fixes);
 	} else if (strcmp(name, "lsd") == 0) {
 		apply_fixes(lsd_fixes);
+	} else if (strcmp(name, "installd") == 0) {
+		apply_fixes(installd_fixes);
 	}
 }
 
