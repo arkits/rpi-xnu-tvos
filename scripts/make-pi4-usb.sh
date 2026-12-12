@@ -62,6 +62,9 @@ hdmi_force_hotplug=1
 hdmi_group=1
 hdmi_mode=4
 disable_overscan=1
+# show the framebuffer as opaque: XNU and tvOS leave the top byte of each pixel 0, which the
+# Pi 4's display hardware would otherwise take as fully transparent (the rainbow stays)
+framebuffer_ignore_alpha=1
 [all]
 EOF
 cat > "$VOL/README.txt" <<'EOF'
