@@ -20,6 +20,24 @@
  
  static void bcm2838_peripherals_init(Object *obj)
  {
+--- a/hw/arm/bcm2838.c
++++ b/hw/arm/bcm2838.c
+@@ -108,6 +108,15 @@
+         return;
+     }
+ 
++    /* rpi-xnu: RPX_GIC_SECURITY=1 gives the GIC-400 its security extensions,
++     * as on a real Pi 4: the guest then runs Non-secure and sees the NS view
++     * (QEMU's direct boot puts the interrupts in Group 1, as the armstub does). */
++    if (getenv("RPX_GIC_SECURITY") &&
++        !object_property_set_bool(OBJECT(&s->gic), "has-security-extensions",
++                                  true, errp)) {
++        return;
++    }
++
+     if (!object_property_set_uint(OBJECT(&s->gic), "num-cpu", BCM283X_NCPUS,
+                                   errp)) {
+         return;
 --- a/hw/arm/raspi4b.c
 +++ b/hw/arm/raspi4b.c
 @@ -22,6 +22,7 @@
