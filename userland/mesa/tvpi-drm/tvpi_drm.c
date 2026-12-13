@@ -47,6 +47,7 @@ static kern_return_t (*IOConnectCallStructMethod)(mach_port_t connect, uint32_t 
 static kern_return_t (*IOConnectMapMemory64)(io_connect_t connect, uint32_t type, task_port_t task, mach_vm_address_t *address,
     mach_vm_size_t *size, uint32_t options);
 static kern_return_t (*IOConnectUnmapMemory64)(io_connect_t connect, uint32_t type, task_port_t task, mach_vm_address_t address);
+static kern_return_t (*IOConnectTrap3)(io_connect_t connect, uint32_t index, uintptr_t p1, uintptr_t p2, uintptr_t p3);
 
 static bool
 iokit(void)
@@ -63,6 +64,7 @@ iokit(void)
 	IOConnectCallStructMethod = dlsym(library, "IOConnectCallStructMethod");
 	IOConnectMapMemory64 = dlsym(library, "IOConnectMapMemory64");
 	IOConnectUnmapMemory64 = dlsym(library, "IOConnectUnmapMemory64");
+	IOConnectTrap3 = dlsym(library, "IOConnectTrap3");      /* (may be missing: then every call is a message) */
 	return IOServiceMatching != NULL && IOServiceGetMatchingService != NULL && IOServiceOpen != NULL && IOObjectRelease != NULL &&
 	       IOConnectCallStructMethod != NULL && IOConnectMapMemory64 != NULL && IOConnectUnmapMemory64 != NULL;
 }
@@ -79,6 +81,7 @@ struct tvpi_v3d_sync {
 static io_connect_t connection;
 static int connection_fd = -1;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static bool by_trap;            /* calls by IOConnectTrap3, not a Mach message each (see call()) */
 
 /*
  * Whether a buffer is idle, known here without a call. The kernel keeps the count of jobs done in a page this
@@ -149,6 +152,14 @@ drmOpenWithType(const char *name, const char *busid, int type)
 				    kIOMapAnywhere | kIOMapReadOnly) == 0 && mapped >= sizeof(uint64_t)) {
 					done_page = (volatile uint64_t *)(uintptr_t)address;
 				}
+				/*
+				 * A kernel with the trap answers selector 0 "unsupported", like the message would; one
+				 * without it answers success, having done nothing (iokit_user_client_trap with no trap).
+				 */
+				if (getenv("TVPI_DRM_MESSAGES") == NULL && IOConnectTrap3 != NULL) {
+					uint64_t nothing = 0;
+					by_trap = IOConnectTrap3(connection, 0, 0, (uintptr_t)&nothing, 0) == kIOReturnUnsupported;
+				}
 			}
 			IOObjectRelease(service);
 		}
@@ -164,7 +175,8 @@ static int
 call(unsigned number, void *data, size_t size)
 {
 	size_t returned = size;
-	kern_return_t result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
+	kern_return_t result = by_trap ? IOConnectTrap3(connection, 0, number, (uintptr_t)data, size) :
+	    IOConnectCallStructMethod(connection, number, data, size, data, &returned);
 
 	switch (result) {
 	case 0:
@@ -310,7 +322,8 @@ stats_add(unsigned nr, uint64_t began)
 		stats_since = now;
 	} else if (stats_us(now - stats_since) >= 10000000) {
 		char line[900], name[8];
-		int n = snprintf(line, sizeof(line), "tvpi-drm: %llu s:", (unsigned long long)(stats_us(now - stats_since) / 1000000));
+		int n = snprintf(line, sizeof(line), "tvpi-drm: %llu s%s:", (unsigned long long)(stats_us(now - stats_since) / 1000000),
+		    by_trap ? " (by trap)" : "");
 
 		/* (the six that took longest in all) */
 		for (int shown = 0; shown < 6; shown++) {

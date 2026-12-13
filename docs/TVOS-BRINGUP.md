@@ -1093,6 +1093,17 @@ missed often: it held 135 buffers, 64 MB, of other sizes. In `bufferMake` and `m
 In QEMU, `WSGL=force` with 30 moves: 535 buffers, 265 MB, 2.0 us per KB (it was 7.5): about 1 ms each, not 12.
 Most of what is left is the VM wiring the pages.
 
+**Calls to the V3D driver by trap.** On the Pi, Mesa's SUBMIT_CL took 214 us, but the driver's own part
+(`v3d: N jobs handed in, X us each in the kernel`) is 10-20 us. The rest was the Mach message of
+`IOConnectCallStructMethod` and the reply. tvpi-drm now makes every call with `IOConnectTrap3(connection, 0,
+selector, struct, size)`. `MiniV3DUserClient::trapCall` copies the struct in and runs the same `externalMethod`, then
+copies the struct back out. Everything a client holds is under `gLock`, so the trap needs no lock of the client's.
+The message path also held the client's lock through every WAIT_BO and SYNCOBJ_WAIT. Without that, one thread
+waiting no longer holds up another thread's submit. At open, tvpi-drm asks selector 0: a kernel with the trap
+answers "unsupported", and an older kernel answers success having done nothing, so tvpi-drm falls back to messages.
+`TVPI_DRM_MESSAGES=1` forces messages. The `tvpi-drm:` stats line says `(by trap)` when the trap is in use. In
+QEMU (`WSGL=force`), SUBMIT_CL went from 90-110 us to 43-84 us. GEM_CLOSE, SYNCOBJ_* and MMAP_BO now take 13-36 us.
+
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the
