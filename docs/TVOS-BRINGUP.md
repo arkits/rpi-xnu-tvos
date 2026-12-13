@@ -556,12 +556,37 @@ Holding an arrow repeats it. The thread:
 - configures a hub it finds. All of the Pi 4's USB 2 traffic goes through the VL805's built-in USB 2.0 hub, so a
   low- or full-speed keyboard there needs the hub's transaction translator. The thread sets the TT fields
   (hub slot, port, MTT, think time) in the xHCI contexts;
-- addresses a boot-protocol keyboard (class 3/1/1) behind the hub or on a root port, then polls its interrupt endpoint;
+- addresses a HID device behind the hub or on a root port, reads its report descriptor, and polls its interrupt
+  endpoint;
 - notices unplug and replug.
 
 Events for the keyboard and the stick share one event ring, so each side hands off events that belong to the other.
-The keyboard can go in any port, beside the stick. Other USB devices are ignored. Mice, gamepads, a hub on a hub
-and USB 3 keyboards are not supported.
+The keyboard can go in any port, beside the stick. The driver does not use the mouse pointer, and it does not
+support gamepads, a hub plugged into a hub, or USB 3 keyboards. A rejected device is logged with its VID:PID and
+interfaces (`usbkbd: hub port 3: 1915:1025 ...`).
+
+**Air-mouse remotes.** The first one tried on the Pi was a 2.4 GHz air mouse with a keyboard on the back: Nordic
+receiver `1915:1025`. The hub and transaction translator worked the first time. The driver still turned it down
+("not a boot keyboard") because its one HID interface is class 3/0/0. It sends four reports, each starting with a
+report ID:
+
+| ID | Kind | Contents |
+|---|---|---|
+| 1 | Consumer control | a 16-bit usage |
+| 2 | Keyboard | the boot layout |
+| 3 | Mouse | |
+| 4 | System control | |
+
+`tools/usbhid-test/hidcap.c` recorded each button on the Mac. The arrows, OK (Enter) and Menu (Application, 0x65) are
+keyboard keys. Back (AC Back 0x224), Home (AC Home 0x223), Play/Pause (0xcd), volume and track are consumer keys.
+`bsd/dev/arm/bcm_usb_hid.h` therefore parses the report descriptor to find the keyboard keys, modifier bits and
+consumer keys. It also maps the consumer keys to tvOS keys: Back is Menu, Home is Home, Play/Pause is play.
+A boot keyboard whose descriptor can't be parsed falls back to the boot protocol. `tools/usbhid-test/run.sh` checks
+the parser on the host, under ASan and UBSan:
+
+- the remote's own descriptor, with its captured reports replayed;
+- QEMU's `usb-kbd` descriptor;
+- 200,000 random descriptors.
 
 `scripts/test-usb-keyboard.sh` boots the USB image in QEMU with a `usb-kbd` behind a `usb-hub`. It checks that Right
 moves the focus, unplugs the keyboard and plugs it back in with `device_del`/`device_add`, then checks that Right
