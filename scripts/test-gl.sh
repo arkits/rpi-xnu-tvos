@@ -7,6 +7,7 @@
 #                   end with the V3D as its driver, and the kernel had no job stop and did not panic.
 #                   Only a Pi says whether the V3D draws what Mesa asks for.
 # The image must have the pieces in it: scripts/build-mesa.sh, then scripts/install-gl.sh IMAGE.
+#   SNAPSHOT=off    the run writes to the image (two runs: the second finds the first one's shader cache).
 # Results: build/qemu-gl/serial.log
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
@@ -26,7 +27,7 @@ M=$out/m.sock; L=$out/serial.log
 "$QEMU" -M raspi4b -kernel "$out/obj/loader.img" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" -m 4G \
   -display none -chardev socket,id=ser0,path="$out/serial.sock",server=on,wait=off,logfile="$L" \
   -serial chardev:ser0 -monitor unix:"$M",server,nowait \
-  -drive if=none,id=stick,format=raw,snapshot=on,file="$img" -device usb-storage,bus=usb-bus.1,port=1,drive=stick \
+  -drive if=none,id=stick,format=raw,snapshot=${SNAPSHOT:-on},file="$img" -device usb-storage,bus=usb-bus.1,port=1,drive=stick \
   < /dev/null > "$out/qemu.out" 2>&1 &
 Q=$!
 trap 'kill $Q 2>/dev/null || true' EXIT

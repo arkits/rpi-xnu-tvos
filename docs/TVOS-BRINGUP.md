@@ -779,7 +779,7 @@ Metal implementation with a compiler from Apple's AIR (HakiOS has one, written f
 | The window server on OpenGL ES | `userland/eagl/window_server.c`: QuartzCore changed inside backboardd (below) | works in QEMU with Mesa's software driver; off unless asked for |
 | The frame into the display's surface | an IOSurface's pixels as a buffer of the V3D's (`MiniV3D`, Mesa, EAGL) | the jobs run in QEMU; not yet run on a Pi |
 | The display | a 1080p framebuffer in pages that the firmware flips between; each frame copied once, not scaled | works in QEMU |
-| The frame without any copy | the display's IOSurface shown by the HVS itself | not yet (the kernel reports the firmware's display lists for it) |
+| The frame without any copy | the display's IOSurface shown by the HVS itself (below) | works in QEMU's HVS model; not yet run on a Pi |
 
 #### What tvOS 26.4's CoreAnimation can still do with OpenGL ES
 
@@ -895,8 +895,38 @@ it with the CPU. Now:
   asked for, the frame is put into the first page and flipping is over (`fb_flip=0`: never begun). The line
   `flipping: the firmware was told N times which page to show: N us each` says what a flip costs.
 - At its start the driver reads the HVS's registers and the display lists the firmware wrote (`HVS:` lines),
-  and says where in a list the framebuffer's address is. That word is what would have to change for the HVS
-  to show the window server's surface itself, with no copy at all. Nothing is written there yet.
+  and says where in a list the framebuffer's address is.
+
+#### The frame without any copy: HVS scanout
+
+On a Pi 4 the firmware's list for its framebuffer was list 1, at word 1636 of the HVS's list memory:
+
+    4800d807 00000000 4000fff0 04380780 040c0000 fd2f9000 fda91600 00001e00   80000000
+
+One plane of 8 words (control word: valid, 8 words long, unscaled, RGBA8888), its size in word 3 (1080 << 16 |
+1920), the address of its pixels in word 5 (a bus address: the physical address below 1 GB with 0xc0000000 over it),
+the HVS's own context for it in word 6 (the address it is fetching from), the pitch in word 7; then the word that ends
+the list. Linux's vc4 driver flips a page by writing word 5 (`vc4_plane_async_set_fb`), and the HVS takes the new
+address at the next frame. With `fb_hvs=1` (the default) the kernel does the same:
+
+- `hvsFind` finds the plane whose address is the first page's, with the panel's size and pitch.
+- Every frame is shown by writing its address there: the driver's own pages, and the window server's frames.
+  CoreAnimation's frames for the display (the IOSurfaces it asks for in the region `PurpleGfxMem`) are made in one
+  piece below 1 GB (`MiniIOSurfaceSetScanoutBelow`; 4 pieces of 8 MB put aside at start). A frame that is one such
+  surface over the whole screen is shown as it is: the GPU draws it, the HVS fetches it, and nothing copies it
+  (`flipping: N frames shown by address, N of them the window server's surfaces as they are (scanout)`).
+  A surface the processor drew (the software renderer) is written back from its cache first.
+- A flip is taken when the plane's context word is inside the new frame. Until then the surface on the screen
+  stays held, and GPU work that would draw into it waits.
+- Before each write the list is checked: the same list, the same plane, and the address written last. If the
+  firmware has changed it (`THE DISPLAY LIST CHANGED`), the HVS is no longer written, the firmware is told which
+  page to show again, and frames are copied, as before.
+- `fb_hvs=0`: flips through the firmware, frames copied. `fb_scanout=0`: the HVS shows the pages, frames copied.
+
+`patches/qemu-pi4-hvs.patch` models what this needs: registers and list memory, the firmware's list as above
+(written again when the mailbox changes the framebuffer), and at every refresh the plane's address latched and shown
+on QEMU's screen, its context word set inside that frame. A screenshot is then of what the HVS fetches.
+`RPX_HVS_REWRITE_S=N` has the "firmware" write its list somewhere else after N seconds, to test the way back.
 
 ### The kernel driver
 
@@ -957,6 +987,13 @@ took, and how often its thread was woken by the interrupt and by time (`v3d_quie
 looked up in the device's copy at run time. A "sync file" is a descriptor of `/dev/null` with a job's number
 remembered beside it.
 
+Mesa is built with its shader cache (`-Dshader-cache=enabled`). v3d names its cache by an ELF build-id, which a
+Mach-O library doesn't have; `v3d-darwin.patch` falls back to the library's file time, as Mesa's other drivers do.
+EAGL and the test set `MESA_SHADER_CACHE_DIR` to `/private/var/tmp/mesa-shaders-<uid>`, so compiled shaders last from
+boot to boot and only the first boot after a new Mesa compiles them. The test calls `sync()` after its run, because
+a Pi is usually switched off without a shutdown. The `hakios-gl: frame` lines also give the time spent inside GL
+calls and the longest call (`glslow=US` logs every call longer than that).
+
 `tvpi-gltest` (`userland/mesa/gltest`) draws a cleared target, a triangle, a blended and a depth-tested square, a
 texture and its mipmaps, reads 15 pixels back and says what they are (`gltest:` lines). Then it times frames of
 1920x1080, and draws into an IOSurface (6 more pixels, read from the surface's memory). libtvpi starts it once after each boot, from inside configd. `scripts/install-gl.sh` puts Mesa, the test
@@ -984,7 +1021,12 @@ doesn't set them up again after a reset fails.
 | `WSGL=force scripts/test-wsgl.sh` | the window server on Mesa's `v3d` and the model: the display's IOSurfaces as the V3D's buffers, over 100 frames of jobs | backboardd started once, no job failed, no reset; the screen stays as it was (the model draws nothing) |
 | `WSGL=1 scripts/test-wsgl.sh` | the test pictures on the model, which draws nothing | both come out wrong, and the software renderer stays, as it must |
 | `scripts/test-usb-keyboard.sh` | 1920x1080 in two pages, CoreAnimation's software renderer: the Home screen, keys | PASS; the firmware model is told each page in 20-320 microseconds |
-| `WSGL=software WSGL_SWITCH=1 scripts/test-wsgl.sh` | the same display under OpenGL ES, then the key `G` | the Home screen under OpenGL ES, flipping; the first run's check for the Home screen coming back was wrong (fixed), the rerun not finished |
+| `WSGL=software WSGL_SWITCH=1 scripts/test-wsgl.sh` | the same display under OpenGL ES, then the key `G` | the Home screen under OpenGL ES, flipping; the first run's check for the Home screen coming back was wrong (fixed) |
+| `scripts/test-usb-keyboard.sh`, HVS model | the window server's frames shown by the HVS as they are (scanout), software renderer | PASS; every frame while moving scanned out, the pictures right |
+| `RPX_HVS_REWRITE_S=150 scripts/test-usb-keyboard.sh` | the firmware writes its list elsewhere during the boot | `THE DISPLAY LIST CHANGED` at the next flip, then the firmware's pages and copies; PASS, the pictures right |
+| `WSGL=software WSGL_SWITCH=1 scripts/test-wsgl.sh`, HVS model | scanout of frames drawn by OpenGL ES (software), then `G` | PASS; Home again after `G` |
+| `WSGL=force scripts/test-wsgl.sh`, HVS model | scanout of the V3D's buffers | PASS; every frame a V3D buffer shown as it is, no job failed |
+| `SNAPSHOT=off scripts/test-gl.sh`, twice on one image | Mesa's shader cache from boot to boot | the first boot writes 101 files (1.3 MB); the second finds every shader, its first frame 186 ms instead of 262 |
 
 QEMU's framebuffer is at most 2560 lines high, so the loader gets two pages of 1080 lines there and not the three
 it asks for first. With one page (a firmware that gives no more) the display draws into the page that is shown, as

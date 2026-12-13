@@ -1,23 +1,202 @@
 --- a/hw/arm/raspi4b.c
 +++ b/hw/arm/raspi4b.c
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,9 @@
  #include "qom/object.h"
  #include "hw/arm/bcm2838.h"
  #include "hw/core/sysbus.h"
 +#include "hw/misc/unimp.h"
++#include "qemu/timer.h"
++#include "system/address-spaces.h"
  #include <libfdt.h>
  
  #define TYPE_RASPI4B_MACHINE MACHINE_TYPE_NAME("raspi4b")
-@@ -128,6 +129,12 @@
+@@ -91,6 +94,134 @@
+     }
+ }
+ 
++/*
++ * rpi-xnu: a small model of the BCM2711's HVS (the display controller, Linux's drivers/gpu/drm/vc4/vc4_hvs.c and
++ * vc4_regs.h), as much of it as a kernel that shows its frames through the firmware's display list needs:
++ *  - registers at 0xfe400000 and display list memory at +0x4000 (4096 words) that read back what was written;
++ *  - the firmware's part: for its framebuffer, the list a real Pi 4's firmware wrote (seen on one, 12 December 2026:
++ *    "4800d807 00000000 4000fff0 04380780 040c0000 fd2f9000 fda91600 00001e00", then 80000000 to end it) at word 1636,
++ *    DISPLIST1 at it and channel 1 on; written again whenever the mailbox changes the framebuffer or its offset
++ *    (RPX_HVS_MOVE=1: each time at another place in the list memory, as a firmware might; RPX_HVS_REWRITE_S=N: once
++ *    more, at another place, N seconds of virtual time after the first, as a firmware that changes the mode would);
++ *  - at every refresh (60 a second, virtual time): the plane's address (word 5) and pitch (word 7) latched and shown
++ *    by the framebuffer device, the plane's context word (6) set to an address inside the frame being fetched, and
++ *    the frame count in DISPSTAT1 (bits 17:12) advanced.
++ */
++#define RPX_HVS_BASE        0xfe400000
++#define RPX_HVS_LIST_MEMORY 0x4000
++#define RPX_HVS_WORDS       (0x8000 / 4)
++#define RPX_HVS_DISPLIST1   (0x24 / 4)
++#define RPX_HVS_DISPCTRL1   (0x50 / 4)
++#define RPX_HVS_DISPSTAT1   (0x58 / 4)
++
++static struct {
++    MemoryRegion iomem;
++    QEMUTimer *timer;
++    BCM2835FBState *fb;
++    uint32_t regs[RPX_HVS_WORDS];
++    BCM2835FBConfig seen;
++    bool seen_any, move;
++    int64_t rewrite_at;
++    uint32_t written, latched;
++} rpx_hvs;
++
++static uint64_t rpx_hvs_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return rpx_hvs.regs[(addr & 0x7ffc) / 4];
++}
++
++static void rpx_hvs_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    rpx_hvs.regs[(addr & 0x7ffc) / 4] = (uint32_t)value;
++}
++
++static const MemoryRegionOps rpx_hvs_ops = {
++    .read = rpx_hvs_read,
++    .write = rpx_hvs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void rpx_hvs_firmware_list(void)
++{
++    BCM2835FBConfig *c = &rpx_hvs.fb->config;
++    uint32_t pitch = bcm2835_fb_get_pitch(c);
++    uint32_t yoff = (c->xres_virtual > c->xres || c->yres_virtual > c->yres) ? c->yoffset : 0;
++    uint32_t at = rpx_hvs.move || rpx_hvs.rewrite_at < 0 ? 1636 + 64 * (rpx_hvs.written % 4) : 1636;
++    uint32_t *list = &rpx_hvs.regs[RPX_HVS_LIST_MEMORY / 4 + at];
++
++    list[0] = 0x4800d807;
++    list[1] = 0;
++    list[2] = 0x4000fff0;
++    list[3] = (c->yres << 16) | c->xres;
++    list[4] = 0;
++    list[5] = 0xc0000000 | ((c->base + yoff * pitch) & 0x3fffffff);
++    list[6] = 0;
++    list[7] = pitch;
++    list[8] = 0x80000000;
++    rpx_hvs.regs[RPX_HVS_DISPLIST1] = at;
++    rpx_hvs.regs[RPX_HVS_DISPCTRL1] = 0x80000000 | (c->xres << 12) | c->yres;
++    rpx_hvs.written++;
++}
++
++static void rpx_hvs_refresh(void *opaque)
++{
++    BCM2835FBState *fb = rpx_hvs.fb;
++    BCM2835FBConfig *c = &fb->config;
++
++    if (c->xres != 0 && (!rpx_hvs.seen_any || memcmp(&rpx_hvs.seen, c, sizeof(*c)) != 0)) {
++        rpx_hvs_firmware_list();
++        rpx_hvs.seen = *c;
++        rpx_hvs.seen_any = true;
++    }
++    if (rpx_hvs.rewrite_at > 0 && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= rpx_hvs.rewrite_at) {
++        rpx_hvs.rewrite_at = -1;        /* (from now on each list goes to another place) */
++        rpx_hvs_firmware_list();
++    }
++    if (rpx_hvs.seen_any && (rpx_hvs.regs[RPX_HVS_DISPCTRL1] & 0x80000000)) {
++        uint32_t at = rpx_hvs.regs[RPX_HVS_DISPLIST1];
++
++        if (at + 8 < RPX_HVS_WORDS - RPX_HVS_LIST_MEMORY / 4) {
++            uint32_t *list = &rpx_hvs.regs[RPX_HVS_LIST_MEMORY / 4 + at];
++            uint32_t ptr = list[5], pitch = list[7] & 0xffff;
++
++            if (list[0] != 0x80000000 && pitch != 0) {
++                if (!fb->hvs_on || fb->hvs_base != (ptr & 0x3fffffff) || fb->hvs_pitch != pitch) {
++                    fb->hvs_base = ptr & 0x3fffffff;
++                    fb->hvs_pitch = pitch;
++                    fb->hvs_on = true;
++                    fb->invalidate = true;
++                }
++                /* (the frame's fetch halfway: the context word is inside the frame now on the screen) */
++                list[6] = ptr + pitch * (c->yres / 2);
++                rpx_hvs.latched++;
++            }
++        }
++    }
++    {
++        uint32_t st = rpx_hvs.regs[RPX_HVS_DISPSTAT1];
++        uint32_t count = ((st >> 12) + 1) & 0x3f;
++
++        rpx_hvs.regs[RPX_HVS_DISPSTAT1] = 0x80000000 | (count << 12);
++    }
++    timer_mod(rpx_hvs.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
++}
++
++static void rpx_hvs_init(BCM2835FBState *fb)
++{
++    rpx_hvs.fb = fb;
++    rpx_hvs.move = getenv("RPX_HVS_MOVE") != NULL;
++    if (getenv("RPX_HVS_REWRITE_S")) {
++        rpx_hvs.rewrite_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                             (int64_t)atoi(getenv("RPX_HVS_REWRITE_S")) * NANOSECONDS_PER_SECOND;
++    }
++    memory_region_init_io(&rpx_hvs.iomem, NULL, &rpx_hvs_ops, NULL, "bcm2711-hvs", 0x8000);
++    memory_region_add_subregion_overlap(get_system_memory(), RPX_HVS_BASE, &rpx_hvs.iomem, 10);
++    rpx_hvs.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rpx_hvs_refresh, NULL);
++    timer_mod(rpx_hvs.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
++}
++
+ static void raspi4b_machine_init(MachineState *machine)
+ {
+     Raspi4bMachineState *s = RASPI4B_MACHINE(machine);
+@@ -128,6 +259,12 @@
      }
  
      /*
-+     * rpi-xnu: the display controller (the HVS) is not modelled; its registers and display lists read as zeroes,
-+     * so that a kernel that looks at them (MiniIOMobileFramebuffer's report) finds no list instead of a bus error.
++     * rpi-xnu: the display controller (the HVS, bcm2711-hvs): its registers and display list memory, the list the
++     * firmware writes for its framebuffer, and the plane's address latched at each refresh (rpx_hvs_* above).
 +     */
-+    create_unimplemented_device("bcm2711-hvs", 0xfe400000, 0x8000);
++    rpx_hvs_init(&soc->peripherals.parent_obj.fb);
 +
 +    /*
       * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
       * which QEMU does not model. -device virtio-net-device plugs into it. No interrupt: the kernel's
       * driver (bsd/dev/arm/tvpi_vnet.c) polls.
+--- a/hw/display/bcm2835_fb.c
++++ b/hw/display/bcm2835_fb.c
+@@ -169,6 +169,11 @@
+         xoff = s->config.xoffset;
+         yoff = s->config.yoffset;
+     }
++    /* rpi-xnu: what the HVS model latched from its display list (hvs_base is a bus address's low 30 bits) */
++    if (s->hvs_on && s->hvs_pitch >= s->config.xres * (s->config.bpp >> 3)) {
++        src_width = s->hvs_pitch;
++        xoff = yoff = 0;
++    }
+ 
+     dest_width = s->config.xres;
+ 
+@@ -196,6 +201,10 @@
+ 
+     if (s->invalidate) {
+         hwaddr base = s->config.base + xoff + (hwaddr)yoff * src_width;
++
++        if (s->hvs_on && s->hvs_pitch >= s->config.xres * (s->config.bpp >> 3)) {
++            base = s->hvs_base;
++        }
+         framebuffer_update_memory_section(&s->fbsection, s->dma_mr,
+                                           base,
+                                           s->config.yres, src_width);
+--- a/include/hw/display/bcm2835_fb.h
++++ b/include/hw/display/bcm2835_fb.h
+@@ -51,6 +51,14 @@
+ 
+     BCM2835FBConfig config;
+     BCM2835FBConfig initial_config;
++
++    /*
++     * rpi-xnu: the BCM2711's HVS model (hw/arm/raspi4b.c) latches the address and pitch of the plane in its display
++     * list at each refresh; when hvs_on, the screen shows the pixels from there instead of from the mailbox's
++     * framebuffer and offsets, as the real display controller does.
++     */
++    bool hvs_on;
++    uint32_t hvs_base, hvs_pitch;
+ };
+ 
+ void bcm2835_fb_reconfigure(BCM2835FBState *s, BCM2835FBConfig *newconfig);

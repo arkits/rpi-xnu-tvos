@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <fts.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -510,9 +512,33 @@ surface(int software, int width, int height)
 	CFRelease(made);
 }
 
+/* the files under DIR and their bytes (Mesa's shader cache: a directory of the driver, then files by their hash) */
+static void
+cache_count(const char *dir, unsigned *files, unsigned long long *bytes)
+{
+	char *paths[] = { (char *)dir, NULL };
+	FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+	FTSENT *e;
+
+	*files = 0;
+	*bytes = 0;
+	if (fts == NULL) {
+		return;
+	}
+	while ((e = fts_read(fts)) != NULL) {
+		if (e->fts_info == FTS_F) {
+			(*files)++;
+			*bytes += (unsigned long long)e->fts_statp->st_size;
+		}
+	}
+	fts_close(fts);
+}
+
 int
 main(int argc, char **argv)
 {
+	unsigned cache_before = 0, cache_after = 0;
+	unsigned long long cache_bytes = 0;
 	static unsigned char window[16 * 16 * 4];
 	const int attributes[] = {
 		OSMESA_FORMAT, OSMESA_RGBA, OSMESA_DEPTH_BITS, 24, OSMESA_STENCIL_BITS, 8,
@@ -534,6 +560,15 @@ main(int argc, char **argv)
 	} else if (!have_v3d(wait ? atoi(wait) : 90)) {
 		say("no V3D service in the kernel: Mesa will draw in software");
 	}
+	{
+		/* tvpi: Mesa's shader cache (-Dshader-cache=enabled) where it lasts from boot to boot, a directory for each user
+		 * (configd's test is root's, the window server need not be); MESA_SHADER_CACHE_DIR set already wins */
+		char dir[64];
+
+		snprintf(dir, sizeof(dir), "/private/var/tmp/mesa-shaders-%u", (unsigned) getuid());
+		setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+		cache_count(getenv("MESA_SHADER_CACHE_DIR"), &cache_before, &cache_bytes);
+	}
 	context = OSMesaCreateContextAttribs(attributes, NULL);
 	if (context == NULL || !OSMesaMakeCurrent(context, window, GL_UNSIGNED_BYTE, 16, 16)) {
 		say("FAIL: no OpenGL ES context (%p)", (void *)context);
@@ -553,6 +588,12 @@ main(int argc, char **argv)
 		frames(count, width, height);
 	}
 	surface(software, width, height);
+	/* (the V3D's compiled shaders are kept from boot to boot: on a boot after the first, none is added; written out now,
+	 * as a Pi is often switched off without a shutdown) */
+	sync();
+	cache_count(getenv("MESA_SHADER_CACHE_DIR"), &cache_after, &cache_bytes);
+	say("shader cache %s: %u files before, %u after (%llu KB)%s", getenv("MESA_SHADER_CACHE_DIR"), cache_before, cache_after,
+	    cache_bytes >> 10, cache_after == 0 ? ": NOT WRITTEN" : cache_after == cache_before ? ": every shader found in it" : "");
 	if (glGetError() != GL_NO_ERROR) {
 		say("OpenGL ES reports an error");
 		wrong++;

@@ -316,6 +316,9 @@ struct eagl {
 	} line;
 	/* a frame's worth */
 	unsigned calls, draws, triangles, uploads, clears, last_draws;
+	/* tvpi: of a frame's time, how much was inside GL calls (Mesa's processor time and its waits), and its longest call */
+	uint64_t gl_us, gl_most_us;
+	unsigned gl_most_offset;
 	uint64_t upload_bytes, began, attaching, flushing;
 	/* everything so far */
 	unsigned frames, shaders, programs, errors, shared, refused;
@@ -417,9 +420,7 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
-	if (slow_calls_us != 0) {
-		call_began_us = now_us();
-	}
+	call_began_us = now_us();
 }
 
 static void
@@ -430,6 +431,15 @@ eagl_leave(struct eagl *e, unsigned offset)
 	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
 		if (e->errors++ < 60) {
 			say("hakios-gl: %s: error %#x\n", eagl_slot_name(offset), error);
+		}
+	}
+	{
+		uint64_t now = now_us(), took = now - call_began_us;
+
+		e->gl_us += took;
+		if (took > e->gl_most_us) {
+			e->gl_most_us = took;
+			e->gl_most_offset = offset;
 		}
 	}
 	if (slow_calls_us != 0) {
@@ -1149,10 +1159,12 @@ frame_end(struct eagl *e, bool finished)
 	if (e->frames <= 40 || e->frames % 20 == 0) {
 		say("hakios-gl: frame %u: %u GL calls, %u draws, %u triangles, %u clears; %u textures refilled from IOSurfaces "
 		    "(%llu KB); %u picture%s copied out, %u drawn in place; %llu us (%llu handing on, %llu waiting, %llu copying "
-		    "out), %llu before it for the IOSurfaces\n", e->frames, e->calls, e->draws, e->triangles, e->clears, e->uploads,
-		    e->upload_bytes >> 10, copied, copied == 1 ? "" : "s", in_place, after - e->began, e->flushing, waited - before,
-		    after - waited, e->attaching);
+		    "out), %llu before it for the IOSurfaces; %llu in GL calls, the longest %s %llu\n", e->frames, e->calls, e->draws,
+		    e->triangles, e->clears, e->uploads, e->upload_bytes >> 10, copied, copied == 1 ? "" : "s", in_place,
+		    after - e->began, e->flushing, waited - before, after - waited, e->attaching, e->gl_us,
+		    e->gl_most_us != 0 ? eagl_slot_name(e->gl_most_offset) : "-", e->gl_most_us);
 	}
+	e->gl_us = e->gl_most_us = 0;
 	if (e->frames == 30 || e->frames % 200 == 0) {
 		summary(e);
 	}

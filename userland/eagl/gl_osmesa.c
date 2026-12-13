@@ -10,7 +10,9 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 #include "board/gl.h"
@@ -57,6 +59,14 @@ hakios_gl_create(int version)
 	};
 	struct hakios_gl *gl = calloc(1, sizeof(*gl));
 
+	{
+		/* tvpi: Mesa's shader cache (-Dshader-cache=enabled) where it lasts from boot to boot, a directory for each user
+		 * (configd's test is root's, the window server need not be); MESA_SHADER_CACHE_DIR set already wins */
+		char dir[64];
+
+		snprintf(dir, sizeof(dir), "/private/var/tmp/mesa-shaders-%u", (unsigned) getuid());
+		setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+	}
 	if (gl != NULL && (gl->context = OSMesaCreateContextAttribs(attributes, NULL)) == NULL) {
 		free(gl);
 		gl = NULL;

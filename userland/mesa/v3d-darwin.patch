@@ -63,6 +63,44 @@ index 76c7a6c..541c354 100644
          if (bo->map == MAP_FAILED) {
                  fprintf(stderr, "mmap of bo %d (offset 0x%016llx, size %d) failed\n",
                          bo->handle, (long long)offset, bo->size);
+diff --git a/src/gallium/drivers/v3d/v3d_disk_cache.c b/src/gallium/drivers/v3d/v3d_disk_cache.c
+index 51587b1..cf656f2 100644
+--- a/src/gallium/drivers/v3d/v3d_disk_cache.c
++++ b/src/gallium/drivers/v3d/v3d_disk_cache.c
+@@ -52,15 +52,27 @@ v3d_key_size(gl_shader_stage stage)
+ 
+ void v3d_disk_cache_init(struct v3d_screen *screen)
+ {
++        char timestamp[41];
++#ifdef HAVE_DL_ITERATE_PHDR
+         const struct build_id_note *note =
+                 build_id_find_nhdr_for_addr(v3d_disk_cache_init);
+-        assert(note && build_id_length(note) == 20);
+-
+-        const uint8_t *id_sha1 = build_id_data(note);
+-        assert(id_sha1);
+ 
+-        char timestamp[41];
+-        _mesa_sha1_format(timestamp, id_sha1);
++        if (note && build_id_length(note) == 20) {
++                _mesa_sha1_format(timestamp, build_id_data(note));
++        } else
++#endif
++        {
++                /* tvpi: Mach-O has no ELF build-id note; the library's own identity as the disk cache knows it
++                 * (its file's time), as the other drivers without one do */
++                struct mesa_sha1 ctx;
++                uint8_t sha1[20];
++
++                _mesa_sha1_init(&ctx);
++                if (!disk_cache_get_function_identifier(v3d_disk_cache_init, &ctx))
++                        return;
++                _mesa_sha1_final(&ctx, sha1);
++                _mesa_sha1_format(timestamp, sha1);
++        }
+ 
+         screen->disk_cache =
+                 disk_cache_create(v3d_screen_get_name((struct pipe_screen *) screen),
 diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
 index 5abd6ee..527d29e 100644
 --- a/src/gallium/drivers/v3d/v3d_screen.c
