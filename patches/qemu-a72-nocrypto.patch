@@ -1,0 +1,18 @@
+--- a/target/arm/tcg/cpu64.c	2026-12-12 17:00:07
++++ b/target/arm/tcg/cpu64.c	2026-12-12 17:00:07
+@@ -313,6 +313,15 @@
+     SET_IDREG(isar, ID_AA64PFR0, 0x00002222);
+     SET_IDREG(isar, ID_AA64DFR0, 0x10305106);
+     SET_IDREG(isar, ID_AA64ISAR0, 0x00011120);
++    /*
++     * rpi-xnu: the Pi 4's BCM2711 is a Cortex-A72 built without the Cryptography Extension (no AES,
++     * SHA1, SHA256, PMULL; CRC32 only), and its ID registers say so. Model that, so code using those
++     * instructions faults here as it does on the board. RPX_A72_CRYPTO=1 restores the full A72.
++     */
++    if (!getenv("RPX_A72_CRYPTO")) {
++        SET_IDREG(isar, ID_AA64ISAR0, 0x00010000);
++        SET_IDREG(isar, ID_ISAR5, 0x00010001);
++    }
+     SET_IDREG(isar, ID_AA64MMFR0, 0x00001124);
+     cpu->isar.dbgdidr = 0x3516d000;
+     cpu->isar.dbgdevid = 0x01110f13;
