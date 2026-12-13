@@ -595,6 +595,26 @@ keyboard's Enable Slot command with "No Slots Available". `patches/qemu-pi4-xhci
 the VL805. QEMU's hub is full speed and has no transaction translator, so the high-speed-hub TT path is tested only
 on the Pi.
 
+**Performance on the Pi.** The kernel prints a `pi:` line to serial every 10 s (`bcm_usb_kbd.h`). It reports:
+
+- the ARM clock, both as the firmware sees it and from the cycle counter;
+- throttle flags and temperature;
+- crypto traps per second.
+
+On the Home screen it showed two causes of the slow UI (video IMG_3002).
+
+- **The firmware drops the ARM to 600 MHz about a minute after power-on** and stays there until an OS asks for
+  more. Linux's cpufreq asks; we didn't. Throttle flags were 0 and the board was at 45 C: it wasn't under-voltage
+  or heat. The kernel now asks for the maximum with SET_CLOCK_RATE (0x00038002, clock 3) and checks every 10 s.
+  `pi: ARM clock set to 1500 MHz: ok`, and the cycle counter stays at 1500 MHz past the first minute.
+- **Emulated crypto.** In QEMU, user code trapped up to ~409,000 times a second while the UI came up. The trap
+  handler now keeps emulating the crypto and plain SIMD instructions that follow (EOR, ORR, ADD .4S/.2D), up to 256
+  per trap. The peak fell to ~85,000 traps a second for 2.2 million instructions; on the Pi, after boot, it is
+  a few thousand traps a second.
+
+Both caches are on (SCTLR_EL1 C and I). While the focus moves, the Pi draws 20-45 frames a second; the kernel's
+copy of each 1920x1080 frame took 10-11 ms at 600 MHz.
+
 ### USB-only boot: the image
 
 Use the entire `build/usb-only/pi4-tvos-usb.img` on a single USB 3 stick of 32 GB or more. Imaging erases the stick.
