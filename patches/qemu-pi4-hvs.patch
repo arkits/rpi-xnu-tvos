@@ -1,0 +1,23 @@
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -23,6 +23,7 @@
+ #include "qom/object.h"
+ #include "hw/arm/bcm2838.h"
+ #include "hw/core/sysbus.h"
++#include "hw/misc/unimp.h"
+ #include <libfdt.h>
+ 
+ #define TYPE_RASPI4B_MACHINE MACHINE_TYPE_NAME("raspi4b")
+@@ -128,6 +129,12 @@
+     }
+ 
+     /*
++     * rpi-xnu: the display controller (the HVS) is not modelled; its registers and display lists read as zeroes,
++     * so that a kernel that looks at them (MiniIOMobileFramebuffer's report) finds no list instead of a bus error.
++     */
++    create_unimplemented_device("bcm2711-hvs", 0xfe400000, 0x8000);
++
++    /*
+      * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
+      * which QEMU does not model. -device virtio-net-device plugs into it. No interrupt: the kernel's
+      * driver (bsd/dev/arm/tvpi_vnet.c) polls.

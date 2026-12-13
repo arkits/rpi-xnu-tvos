@@ -32,6 +32,23 @@ int drmIoctl(int fd, unsigned long request, void *arg);
 void *tvpi_drm_map(int fd, uint32_t handle, size_t size);
 void tvpi_drm_unmap(int fd, uint32_t handle, void *address);
 
+/*
+ * An IOSurface's pixels as a buffer of the GPU's (the kernel driver's selector 0xe2): the same memory, for the GPU to
+ * draw into what the display shows. tvpi_drm_surface() asks, and gives the buffer's handle and how the pixels lie in
+ * it; Mesa then takes the buffer as Linux's are taken by name (DRM_IOCTL_GEM_OPEN, the name being the surface's ID),
+ * which gives it the same handle. tvpi_drm_surface_done(): that did not happen, the handle is closed.
+ */
+struct tvpi_drm_surface {
+	uint32_t surface;       /* the IOSurface's ID; the rest is the answer */
+	uint32_t handle;
+	uint32_t offset;        /* the buffer's address for the V3D */
+	uint32_t size;          /* its bytes */
+	uint32_t first;         /* where the first pixel is in it */
+	uint32_t width, height, stride, format;
+};
+int tvpi_drm_surface(int fd, struct tvpi_drm_surface *surface);
+void tvpi_drm_surface_done(int fd, uint32_t surface);
+
 /* Buffers as file descriptors: there are none here. */
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);

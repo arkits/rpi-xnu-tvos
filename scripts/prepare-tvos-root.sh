@@ -84,6 +84,9 @@ if [ -f "$RPX_ROOT/build/userland/libOSMesa.8.dylib" ] && [ -f "$RPX_ROOT/build/
   mkdir -p "$R/usr/local/bin"
   cp "$RPX_ROOT/build/userland/libOSMesa.8.dylib" "$R/usr/local/lib/"; own 0 0 usr/local/lib/libOSMesa.8.dylib
   cp "$RPX_ROOT/build/userland/tvpi-gltest" "$R/usr/local/bin/"; own 0 0 usr/local/bin/tvpi-gltest
+  # the window server on OpenGL ES (userland/eagl): there, and used only with the boot-arg exec_env=backboardd:TVPI_GL=...
+  "$RPX_ROOT/userland/eagl/build.sh" "$RPX_ROOT/build/userland/libtvpi-gl.dylib" >/dev/null 2>&1
+  cp "$RPX_ROOT/build/userland/libtvpi-gl.dylib" "$R/usr/local/lib/"; own 0 0 usr/local/lib/libtvpi-gl.dylib
 fi
 # HelloTV.app: an app of our own (userland/hello), in /Applications beside Apple's. HELLO=0 leaves it out.
 rm -rf "$R/Applications/HelloTV.app"

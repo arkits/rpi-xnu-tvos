@@ -64,6 +64,6 @@ xcrun install_name_tool -id /usr/local/lib/libOSMesa.8.dylib "$O/libOSMesa.8.dyl
 xcrun strip -x "$O/libOSMesa.8.dylib" 2>/dev/null
 codesign -f -s - "$O/libOSMesa.8.dylib" 2>/dev/null
 xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -Os -Wall -Wextra -I"$S/include" \
-  -o "$O/tvpi-gltest" "$U/gltest/gltest.c" "$O/libOSMesa.8.dylib"
+  -o "$O/tvpi-gltest" "$U/gltest/gltest.c" "$O/libOSMesa.8.dylib" -framework IOSurface -framework CoreFoundation
 codesign -f -s - "$O/tvpi-gltest" 2>/dev/null
 echo "built $O/libOSMesa.8.dylib ($(du -h "$O/libOSMesa.8.dylib" | cut -f1)) and $O/tvpi-gltest"

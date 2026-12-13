@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <mach/mach.h>
 #include <stdint.h>
@@ -234,12 +235,130 @@ pretend_scaler(void)
 	    getprogname(), fb);
 }
 
+/*
+ * The window server on OpenGL ES (docs/TVOS-BRINGUP.md, 25): only when asked for, with the boot-arg
+ * exec_env=backboardd:TVPI_GL=1 (Mesa's driver for the V3D, if the kernel has the GPU's service by then) or
+ * exec_env=backboardd:TVPI_GL=software (Mesa's software driver). userland/eagl is the library.
+ */
+/*
+ * How often backboardd has been started with OpenGL ES in this boot, kept in a file with the boot's ID (which the
+ * kernel makes anew at every boot). A window server that dies with it comes back with it once more, and after that
+ * without: the software renderer, as before, and a screen that works.
+ */
+#define GL_TRIES_FILE   "/private/var/tmp/tvpi-gl.tries"
+#define GL_TRIES_MOST   2
+
+/*
+ * ... and a word from the serial console, kept the same way for the rest of this boot, goes before TVPI_GL: the key G
+ * starts backboardd again without OpenGL ES, g with it (console_keys_thread()), so that the two can be told apart on
+ * a Pi without another boot.
+ */
+#define GL_MODE_FILE    "/private/var/tmp/tvpi-gl.mode"
+
+static const char *
+window_server_gl_mode(void)
+{
+	static char mode[32];
+	char boot[64] = "", was[64] = "", line[128];
+	size_t length = sizeof(boot) - 1;
+	FILE *file;
+
+	if (sysctlbyname("kern.bootsessionuuid", boot, &length, NULL, 0) != 0 || (file = fopen(GL_MODE_FILE, "r")) == NULL) {
+		return getenv("TVPI_GL");
+	}
+	if (fgets(line, sizeof(line), file) == NULL || sscanf(line, "%63s %31s", was, mode) != 2 || strcmp(was, boot) != 0) {
+		mode[0] = 0;
+	}
+	fclose(file);
+	return mode[0] != 0 ? mode : getenv("TVPI_GL");
+}
+
+/* The key: the word for this boot written down, the count of tries begun again, and backboardd ends (launchd starts it anew). */
+static void
+window_server_gl_switch(const char *mode)
+{
+	char boot[64] = "";
+	size_t length = sizeof(boot) - 1;
+	FILE *file;
+
+	if (sysctlbyname("kern.bootsessionuuid", boot, &length, NULL, 0) != 0 || (file = fopen(GL_MODE_FILE, "w")) == NULL) {
+		fprintf(stderr, "libtvpi: the window server's renderer cannot be changed from here (%s)\n", strerror(errno));
+		return;
+	}
+	fprintf(file, "%s %s\n", boot, mode);
+	fclose(file);
+	unlink("/private/var/tmp/tvpi-gl.tries");
+	fprintf(stderr, "libtvpi: a key asks for the window server %s OpenGL ES (TVPI_GL=%s): backboardd starts again\n",
+	    strcmp(mode, "0") == 0 ? "without" : "with", mode);
+	exit(0);
+}
+
+static int
+window_server_gl_tries(void)
+{
+	char boot[64] = "", was[64] = "", line[128];
+	size_t length = sizeof(boot) - 1;
+	int tries = 0;
+	FILE *file;
+
+	if (sysctlbyname("kern.bootsessionuuid", boot, &length, NULL, 0) != 0) {
+		return 0;       /* (no way to tell one boot from the next: not counted) */
+	}
+	if ((file = fopen(GL_TRIES_FILE, "r")) != NULL) {
+		if (fgets(line, sizeof(line), file) == NULL || sscanf(line, "%63s %d", was, &tries) != 2 || strcmp(was, boot) != 0) {
+			tries = 0;
+		}
+		fclose(file);
+	}
+	if ((file = fopen(GL_TRIES_FILE, "w")) != NULL) {
+		fprintf(file, "%s %d\n", boot, tries + 1);
+		fclose(file);
+	}
+	return tries;
+}
+
+static void
+window_server_gl(void)
+{
+	const char *how = window_server_gl_mode();
+	int tries;
+
+	if (how == NULL || strcmp(how, "0") == 0) {
+		return;
+	}
+	if ((tries = window_server_gl_tries()) >= GL_TRIES_MOST) {
+		int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+		if (console >= 0) {
+			dprintf(console, "libtvpi: %s was started %d times with OpenGL ES (TVPI_GL=%s) in this boot: without it now, the "
+			    "software renderer\n", getprogname(), tries, how);
+			close(console);
+		}
+		return;
+	}
+	if (strcmp(how, "software") == 0) {
+		setenv("OSMESA_SOFTWARE", "1", 1);
+	}
+	/* what the library has to say goes to stderr, which launchd gave backboardd as /dev/null */
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (console >= 0) {
+		dup2(console, 2);
+		close(console);
+	}
+	if (dlopen("/usr/local/lib/libtvpi-gl.dylib", RTLD_NOW) == NULL) {
+		fprintf(stderr, "libtvpi: TVPI_GL=%s, but libtvpi-gl.dylib does not load: %s\n", how, dlerror());
+	} else {
+		fprintf(stderr, "libtvpi: %s: libtvpi-gl.dylib loaded (TVPI_GL=%s)\n", getprogname(), how);
+	}
+}
+
 static void
 window_server_fixes(void)
 {
 	pretend_scaler();
 	orig_copy_iosurface = (copy_iosurface_fn)replace_virtual("CA::WindowServer::IOSurface::copy_iosurface",
 	    VSLOT(VT_WS_IOSURFACE, 0xb8), CA_COPY_IOSURFACE, (void *)cpu_copy_iosurface);
+	window_server_gl();
 }
 
 /* ---- backboardd: keys from the serial console ---------------------------------------------------- */
@@ -522,6 +641,10 @@ console_keys_thread(__unused void *arg)
 
 		if (c < 0) {
 			break;
+		}
+		if (c == 'G' || c == 'g') {
+			window_server_gl_switch(c == 'G' ? "0" : "1");
+			continue;
 		}
 		if (c != 0x1b) {
 			console_key((unsigned char)c, false);

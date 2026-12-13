@@ -130,10 +130,78 @@ call(unsigned number, void *data, size_t size)
 	}
 }
 
+#define TVPI_V3D_SURFACE        0xe2
+/* a surface asked about by tvpi_drm_surface() and not yet taken by name */
+static struct {
+	uint32_t surface, handle, size;
+} asked;
+
+int
+tvpi_drm_surface(int fd, struct tvpi_drm_surface *surface)
+{
+	struct drm_gem_close stale = { 0 };
+	int error = call(TVPI_V3D_SURFACE, surface, sizeof(*surface));
+
+	(void)fd;
+	if (error != 0) {
+		errno = error;
+		return -1;
+	}
+	pthread_mutex_lock(&lock);
+	stale.handle = asked.handle;
+	asked.surface = surface->surface;
+	asked.handle = surface->handle;
+	asked.size = surface->size;
+	pthread_mutex_unlock(&lock);
+	if (stale.handle != 0) {
+		(void)call(DRM_IOCTL_GEM_CLOSE & 0xff, &stale, sizeof(stale));
+	}
+	return 0;
+}
+
+void
+tvpi_drm_surface_done(int fd, uint32_t surface)
+{
+	struct drm_gem_close stale = { 0 };
+
+	(void)fd;
+	pthread_mutex_lock(&lock);
+	if (asked.handle != 0 && asked.surface == surface) {
+		stale.handle = asked.handle;
+		asked.handle = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	if (stale.handle != 0) {
+		(void)call(DRM_IOCTL_GEM_CLOSE & 0xff, &stale, sizeof(stale));
+	}
+}
+
+/* Linux's "open the buffer of this name": the name is an IOSurface's ID here, and the buffer its pixels. */
+static int
+open_by_name(struct drm_gem_open *request)
+{
+	struct tvpi_drm_surface surface = { .surface = request->name };
+	int error = 0;
+
+	pthread_mutex_lock(&lock);
+	if (asked.handle != 0 && asked.surface == request->name) {
+		surface.handle = asked.handle;
+		surface.size = asked.size;
+		asked.handle = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	if (surface.handle == 0) {
+		error = call(TVPI_V3D_SURFACE, &surface, sizeof(surface));
+	}
+	request->handle = surface.handle;
+	request->size = surface.size;
+	return error;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
-	int error = call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
+	int error = request == DRM_IOCTL_GEM_OPEN ? open_by_name(arg) : call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
 
 	(void)fd;
 	if (error != 0) {

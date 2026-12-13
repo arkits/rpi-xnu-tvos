@@ -78,11 +78,17 @@ os_check=0
 auto_initramfs=0
 camera_auto_detect=0
 display_auto_detect=0
-# a 1280x720 framebuffer on HDMI 0, the port next to USB-C, even if the screen answers late
+# HDMI 0, the port next to USB-C, at 1920x1080 and 60 Hz, even if the screen answers late. The loader asks
+# for a 1920x1080 framebuffer (what tvOS draws), in three pages one under the other that the kernel flips between.
 hdmi_force_hotplug=1
 hdmi_group=1
-hdmi_mode=4
+hdmi_mode=16
 disable_overscan=1
+max_framebuffer_height=3240
+# For 3840x2160 at 60 Hz (a screen and a cable that can do it: the firmware's scaler stretches the same
+# framebuffer), replace hdmi_mode=16 with these two lines:
+#hdmi_enable_4kp60=1
+#hdmi_mode=97
 # show the framebuffer as opaque: XNU and tvOS leave the top byte of each pixel 0, which the
 # Pi 4's display hardware would otherwise take as fully transparent (the rainbow stays)
 framebuffer_ignore_alpha=1

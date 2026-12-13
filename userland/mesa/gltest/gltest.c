@@ -1,7 +1,7 @@
 /*
- * tvpi-gltest: OpenGL ES 2 through this system's Mesa (/usr/local/lib/libOSMesa.8.dylib: the Pi 4's V3D when the
+ * tvpi-gltest: OpenGL ES 3 through this system's Mesa (/usr/local/lib/libOSMesa.8.dylib: the Pi 4's V3D when the
  * kernel offers it, Mesa's software driver when not), drawn into textures and read back, so that the pictures need not
- * be seen to be believed. It says on the console ("gltest:" lines) which driver drew, what a few pixels are, and how
+ * be seen to be believed, and into an IOSurface's own memory, read there by the processor (surface()). It says on the console ("gltest:" lines) which driver drew, what a few pixels are, and how
  * long frames of the screen's size take.
  *
  *   tvpi-gltest [FRAMES [WIDTH HEIGHT]]    the timed part: so many frames (30) of that size (1920 x 1080)
@@ -20,12 +20,15 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <GLES2/gl2.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
+#include <GLES3/gl3.h>
 
 /* GL/osmesa.h, as far as it is used here */
 typedef struct osmesa_context *OSMesaContext;
 extern OSMesaContext OSMesaCreateContextAttribs(const int *attributes, OSMesaContext share);
 extern unsigned char OSMesaMakeCurrent(OSMesaContext context, void *buffer, unsigned type, int width, int height);
+extern void (*OSMesaGetProcAddress(const char *name))(void);
 #define OSMESA_FORMAT                   0x22
 #define OSMESA_RGBA                     GL_RGBA
 #define OSMESA_DEPTH_BITS               0x30
@@ -374,13 +377,146 @@ frames(int count, int width, int height)
 	free(image);
 }
 
+static void
+number(CFMutableDictionaryRef dictionary, CFStringRef key, int value)
+{
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &value);
+
+	CFDictionarySetValue(dictionary, key, n);
+	CFRelease(n);
+}
+
+/* The pixel at x, y of the surface, as the processor reads it from the surface's memory (blue first there). */
+static void
+expect_in_memory(const char *what, IOSurfaceRef surface, int x, int y, int red, int green, int blue, int alpha)
+{
+	unsigned char p[4] = { 1, 2, 3, 4 };
+	int ok;
+
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+		memcpy(p, (const unsigned char *)IOSurfaceGetBaseAddress(surface) + (size_t)y * IOSurfaceGetBytesPerRow(surface) + (size_t)x * 4, 4);
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	}
+	ok = abs(p[2] - red) <= 2 && abs(p[1] - green) <= 2 && abs(p[0] - blue) <= 2 && abs(p[3] - alpha) <= 2;
+	checks++;
+	wrong += !ok;
+	say("%-34s at %4d,%-4d  %3d %3d %3d %3d  %s", what, x, y, p[2], p[1], p[0], p[3], ok ? "ok" : "WRONG");
+	if (!ok) {
+		say("%-34s      expected   %3d %3d %3d %3d", "", red, green, blue, alpha);
+	}
+}
+
+/*
+ * An IOSurface as the texture that is drawn into: the GPU writes the surface's memory itself (the kernel driver makes
+ * a buffer of the surface; what glEGLImageTargetTexture2DOES is given here is the surface's ID), which is how the window
+ * server's frame gets to the display without a copy. Drawn into twice and read by the processor after each: the second
+ * reading is of memory the processor has read before, and must not be what its cache kept of it. Then the time a frame
+ * of the screen's size takes to get into a surface from a texture (what the window server's frame costs at its end).
+ */
+static void
+surface(int software, int width, int height)
+{
+	void (*image_target)(GLenum, void *) = (void (*)(GLenum, void *))OSMesaGetProcAddress("glEGLImageTargetTexture2DOES");
+	CFMutableDictionaryRef properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	IOSurfaceRef made;
+	GLuint texture, framebuffer, source_texture, source;
+	GLenum error;
+	double began;
+
+	if (software) {
+		say("an IOSurface as a texture: not with the software driver");
+		return;
+	}
+	number(properties, kIOSurfaceWidth, width);
+	number(properties, kIOSurfaceHeight, height);
+	number(properties, kIOSurfaceBytesPerElement, 4);
+	number(properties, kIOSurfacePixelFormat, 0x42475241);  /* 'BGRA' */
+	made = IOSurfaceCreate(properties);
+	CFRelease(properties);
+	if (made == NULL || image_target == NULL) {
+		say("an IOSurface as a texture: %s", made == NULL ? "no IOSurface" : "the library has no glEGLImageTargetTexture2DOES");
+		wrong++;
+		return;
+	}
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	while (glGetError() != GL_NO_ERROR) {
+	}
+	image_target(GL_TEXTURE_2D, (void *)(uintptr_t)IOSurfaceGetID(made));
+	error = glGetError();
+	glGenFramebuffers(1, &framebuffer);
+	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	if (error != GL_NO_ERROR || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		say("IOSurface %u (%dx%d, %zu bytes a row) is not made a texture to draw into: error %#x, framebuffer %#x",
+		    IOSurfaceGetID(made), width, height, IOSurfaceGetBytesPerRow(made), error, glCheckFramebufferStatus(GL_FRAMEBUFFER));
+		wrong++;
+		return;
+	}
+	say("IOSurface %u (%dx%d, %zu bytes a row) is a texture: the V3D draws into the surface's memory", IOSurfaceGetID(made), width,
+	    height, IOSurfaceGetBytesPerRow(made));
+	glViewport(0, 0, width, height);
+	glDisable(GL_SCISSOR_TEST);
+	glClearColor(64 / 255.f, 128 / 255.f, 191 / 255.f, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(width / 2, 0, width - width / 2, height);
+	glClearColor(1, 0, 128 / 255.f, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	glFinish();
+	expect_in_memory("surface, left, in memory", made, 10, 10, 64, 128, 191, 255);
+	expect_in_memory("surface, right, in memory", made, width - 10, height - 10, 255, 0, 128, 255);
+	expect("surface, left, read by GL", 10, 10, 64, 128, 191, 255);
+	glClearColor(0, 1, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+	expect_in_memory("surface, drawn again, in memory", made, 10, 10, 0, 255, 0, 255);
+	expect_in_memory("surface, drawn again, far corner", made, width - 10, height - 10, 0, 255, 0, 255);
+
+	/* a frame from a texture of the library's own into the surface, upside down, as the window server's ends */
+	source = target(width, height, 0, &source_texture);
+	glBindFramebuffer(GL_FRAMEBUFFER, source);
+	glViewport(0, 0, width, height);
+	glClearColor(0.5f, 0.25f, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+	began = milliseconds();
+	for (int i = 0; i < 10; i++) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+		glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		glFinish();
+	}
+	say("%dx%d: a frame copied into the surface by the V3D, upside down: %.2f ms", width, height, (milliseconds() - began) / 10);
+	expect_in_memory("surface, a frame copied in", made, width / 2, height / 2, 128, 64, 255, 255);
+	began = milliseconds();
+	for (int i = 0; i < 10; i++) {
+		if (IOSurfaceLock(made, kIOSurfaceLockReadOnly, NULL) == 0) {
+			IOSurfaceUnlock(made, kIOSurfaceLockReadOnly, NULL);
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glFinish();
+	}
+	say("%dx%d: ... and with a lock of the surface for the processor's reading after each: %.2f ms", width, height,
+	    (milliseconds() - began) / 10);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glDeleteFramebuffers(1, &framebuffer);
+	glDeleteFramebuffers(1, &source);
+	glDeleteTextures(1, &texture);
+	glDeleteTextures(1, &source_texture);
+	glFinish();
+	CFRelease(made);
+}
+
 int
 main(int argc, char **argv)
 {
 	static unsigned char window[16 * 16 * 4];
 	const int attributes[] = {
 		OSMESA_FORMAT, OSMESA_RGBA, OSMESA_DEPTH_BITS, 24, OSMESA_STENCIL_BITS, 8,
-		OSMESA_PROFILE, OSMESA_ES_PROFILE, OSMESA_CONTEXT_MAJOR_VERSION, 2, OSMESA_CONTEXT_MINOR_VERSION, 0,
+		OSMESA_PROFILE, OSMESA_ES_PROFILE, OSMESA_CONTEXT_MAJOR_VERSION, 3, OSMESA_CONTEXT_MINOR_VERSION, 0,
 		0
 	};
 	int count = argc > 1 ? atoi(argv[1]) : 30, width = argc > 3 ? atoi(argv[2]) : 1920, height = argc > 3 ? atoi(argv[3]) : 1080;
@@ -416,6 +552,7 @@ main(int argc, char **argv)
 	if (count > 0) {
 		frames(count, width, height);
 	}
+	surface(software, width, height);
 	if (glGetError() != GL_NO_ERROR) {
 		say("OpenGL ES reports an error");
 		wrong++;

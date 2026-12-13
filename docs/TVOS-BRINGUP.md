@@ -775,8 +775,11 @@ Metal implementation with a compiler from Apple's AIR (HakiOS has one, written f
 | A stand-in for libdrm | `userland/mesa/tvpi-drm`: Mesa's Linux requests as IOKit calls | works in QEMU |
 | Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS (`scripts/build-mesa.sh`) | works in QEMU; not yet run on a Pi |
 | A test | `userland/mesa/gltest`: draws with OpenGL ES and checks pixels | passes with Mesa's software driver |
-| EAGL | HakiOS's `eagl.c`: CoreAnimation's OpenGL ES calls to Mesa | not yet |
-| The window server on OpenGL ES | a change to QuartzCore inside backboardd (below) | not yet; not tried |
+| EAGL | `userland/eagl`: HakiOS's `eagl.c`, CoreAnimation's OpenGL ES calls to Mesa | works in QEMU with Mesa's software driver |
+| The window server on OpenGL ES | `userland/eagl/window_server.c`: QuartzCore changed inside backboardd (below) | works in QEMU with Mesa's software driver; off unless asked for |
+| The frame into the display's surface | an IOSurface's pixels as a buffer of the V3D's (`MiniV3D`, Mesa, EAGL) | the jobs run in QEMU; not yet run on a Pi |
+| The display | a 1080p framebuffer in pages that the firmware flips between; each frame copied once, not scaled | works in QEMU |
+| The frame without any copy | the display's IOSurface shown by the HVS itself | not yet (the kernel reports the firmware's display lists for it) |
 
 #### What tvOS 26.4's CoreAnimation can still do with OpenGL ES
 
@@ -793,16 +796,107 @@ Read off QuartzCore 1195.9 from the shared cache (`ipsw dyld extract`, `llvm-obj
   `gles_new_context` is only reached from `CARenderOGLNew` (`+[CARenderer rendererWithEAGLContext:options:]`).
   In iOS 16.5, which HakiOS's EAGL was written for, the window server fell back to OpenGL ES by itself.
 
-So EAGL alone does not put the Home screen on the GPU here. The window server has to be made to build its
-renderer on a `GLESContext`: `renderer()` changed in memory inside backboardd (libtvpi is already loaded there) so
-that it calls `gles_new_context` with our `EAGLContext` where it calls `new_metal_context`. Outside the Metal
-context class, few functions of the window server call Metal directly (`AccelServer::renderer`,
-`VirtualServer::renderer`, `IOMFBDisplay::get_ctx`, `WindowServer::IOSurface::allocate_iosurface`); the rest goes
-through `CA::OGL::Context`. Whether that is enough is not known until it is tried. It can be tried in QEMU with
-Mesa's software driver under EAGL, since the path from CoreAnimation to Mesa is the same for both drivers.
+So EAGL alone does not put the Home screen on the GPU here: the window server has to be made to build its
+renderer on a `GLESContext`.
+
+#### The window server on OpenGL ES
+
+`libtvpi-gl.dylib` (`userland/eagl`), which libtvpi loads into backboardd when the boot-args have
+`exec_env=backboardd:TVPI_GL=1` (Mesa's `v3d`) or `TVPI_GL=software` (Mesa's software driver). Without that
+nothing changes: CoreAnimation's own software renderer draws, as before.
+
+- `eagl.c` is HakiOS's (APSL 2.0): it stands behind `OpenGLES.framework`'s `EAGLContext`, and hands
+  CoreAnimation's calls (through the table of `getMacroContextPrivate`, `eagl_slots.txt`) to Mesa. An IOSurface
+  that CoreAnimation draws with is a texture filled from it when it has changed. The one it draws into (the
+  display's) is drawn into a texture of Mesa's own and copied into the surface's memory by the GPU when the frame
+  ends (below); with the software driver it is read back by the CPU.
+- `window_server.c` changes QuartzCore in backboardd's memory. Each change is made only if every instruction it
+  replaces is the one tvOS 26.4 (23L243) has there.
+  1. `AccelServer::renderer()` goes on without a Metal context and calls a function of ours where it called
+     `new_metal_context`; ours makes an `EAGLContext` and hands it to `gles_new_context`.
+  2. Nothing had used the OpenGL ES context for the display in a long time, and it had fallen behind:
+     `CA::OGL::Context::push_surface()` insists that a surface is in the context's list
+     (`track_surface()`), and `GLESContext::make_buffer_current()` never puts the display's surface there (the
+     Metal context does). backboardd stopped on that assertion (`found != slist->end ()`) with the first frame.
+     The surface is put in the list, taken out again in `release_display_surface()`, and
+     `create_surface_from_iosurface()` gets the same.
+- CoreAnimation's OpenGL ES shaders have a mistake of their own in this release: the one for a corner's mask
+  (`supercircleImage`) uses the uniform `coord_arg` and doesn't declare it, so every rounded corner was a white
+  square. `eagl.c` declares it.
+
+`scripts/test-wsgl.sh` boots the USB image in QEMU with `TVPI_GL=software`. The Home screen comes up, the
+keyboard moves the focus, backboardd starts once. Against the same two pictures from CoreAnimation's software
+renderer (`scripts/test-usb-keyboard.sh`): with the Apple TV app in focus, 99.94% of the pixels are within 8 of
+255; on the first screen 85% are, and the rest is the strip of apps' backdrop and the clock's, which the OpenGL
+ES renderer draws see-through where the software renderer draws them black.
+
+This shows that the path from CoreAnimation to Mesa is whole. It says nothing about speed: Mesa's software
+driver under QEMU takes over a second a frame.
 
 The target is 1080p at 60 frames a second, drawn by the GPU. The V3D cannot fill a 4K screen 60 times a second;
 the display hardware (the HVS) can scale 1080p to 4K for free.
+
+**What decides who draws.** `TVPI_GL` in backboardd's environment (`exec_env=backboardd:TVPI_GL=...`):
+
+| `TVPI_GL` | |
+|---|---|
+| `1` | Mesa's `v3d`. The software renderer draws until the kernel has the `MiniV3D` service, and stays if a test picture comes out wrong (below) |
+| `force` | `v3d` without the test picture (QEMU's V3D model draws nothing; the jobs still run) |
+| `software` | Mesa's software driver |
+| `0`, or not set | CoreAnimation's software renderer, as before |
+
+- **A look before the hand-over.** Before the window server gets the context, `window_server.c` clears a 64x64
+  texture to one colour and a corner of it to another and reads two pixels back. Wrong pixels (a GPU that draws
+  nothing, or something else): the software renderer stays. Then the same into an IOSurface's own memory, read
+  there by the CPU, twice, so that the second reading is of memory the CPU has read before. Wrong there:
+  OpenGL ES stays, and frames are read back into their surfaces by the CPU.
+- **A window server that dies.** libtvpi counts in `/private/var/tmp/tvpi-gl.tries` how often backboardd was
+  started with OpenGL ES in this boot (the kernel's `kern.bootsessionuuid` tells one boot from the next). The
+  third start is without it.
+- **From the serial console.** The key `G` starts backboardd again without OpenGL ES, `g` with it (libtvpi
+  writes the word for this boot into `/private/var/tmp/tvpi-gl.mode` and ends backboardd; launchd starts it
+  again). On a Pi the two can be told apart without another boot.
+- `TVPI_GL_AFTER=N`: the context is not made before the window server has asked N times (to see the software
+  renderer hand over while frames are being drawn).
+
+#### The frame into the display's surface
+
+The V3D writes memory through its own MMU, any page. So the frame need not be read back:
+
+- **Kernel.** `MiniV3D`'s selector 0xe2 makes a buffer of an IOSurface's pixels: the same pages (the ones after
+  the surface's page of shared state), held for as long as the buffer is. Only a surface of memory of its own,
+  in one plane. Those pages are cached by the CPU, unlike the V3D's own buffers. What the cache holds of them is
+  written back and forgotten when the buffer is made. Every job that names the buffer is noted in the surface
+  (`drawn`), and whoever reads the pixels afterwards waits for that job and has the cache forget them again:
+  `IOSurfaceLock`, and the display's driver before it copies a frame (`MiniIOSurfaceSyncForCPU`).
+- **libdrm's stand-in.** Linux's "open the buffer of this name" (`DRM_IOCTL_GEM_OPEN`) with the surface's ID as
+  the name.
+- **Mesa.** OSMesa has no EGL. `glEGLImageTargetTexture2DOES` given an IOSurface's ID makes the texture of that
+  buffer, in rows (`DRM_FORMAT_MOD_LINEAR`), as Linux's v3d takes a display's buffer.
+- **EAGL.** Only a texture that is drawn into becomes its surface's memory. The V3D samples tiled textures alone,
+  and Mesa would make a tiled copy of a texture in rows again before every draw that uses it (`glshare=1` in the
+  boot-args: do it all the same).
+
+`tvpi-gltest` draws into an IOSurface of the screen's size this way, reads it by the CPU, and times the copy of a
+frame into it. In QEMU the jobs run and the pixels stay zero, since the model draws nothing.
+
+#### The display
+
+The loader used to ask the firmware for a 1280x720 framebuffer, and the kernel scaled every 1080p frame down to
+it with the CPU. Now:
+
+- The loader asks for 1920x1080, three pages of it one under the other (a "virtual" framebuffer 3240 rows tall,
+  of which the firmware shows the part at the "virtual offset"), then two, then one, whatever the firmware gives.
+  `/chosen/framebuffer-pages` tells the kernel. `config.txt` sets the HDMI mode to 1080p60 (`hdmi_mode=16`);
+  the two lines for 3840x2160 at 60 Hz are in it as comments, and the firmware's scaler then stretches the same
+  framebuffer.
+- `MiniIOMobileFramebuffer` draws a frame into a page that is not shown, 1:1, and tells the firmware to show
+  that page (property 0x00048009, as Linux's `bcm2708_fb` pans). If the firmware's answer is not the offset
+  asked for, the frame is put into the first page and flipping is over (`fb_flip=0`: never begun). The line
+  `flipping: the firmware was told N times which page to show: N us each` says what a flip costs.
+- At its start the driver reads the HVS's registers and the display lists the firmware wrote (`HVS:` lines),
+  and says where in a list the framebuffer's address is. That word is what would have to change for the HVS
+  to show the window server's surface itself, with no copy at all. Nothing is written there yet.
 
 ### The kernel driver
 
@@ -822,8 +916,8 @@ the display hardware (the HVS) can scale 1080p to 4K for free.
    Every program's buffers are in the one table, as with Linux.
 4. **The interrupt.** SPI 74. The handler has the interrupt controller keep the line quiet and wakes the driver's
    thread, which reads the status registers and lets the line through again before it next waits. The thread also
-   looks every millisecond (`v3d_poll_ms=N`), so a missing interrupt costs time and not correctness. `v3d_irq=0`
-   leaves the interrupt out.
+   looks every 250 microseconds (`v3d_poll_us=N`, or `v3d_poll_ms=N`), so a missing interrupt costs time and not
+   correctness. `v3d_irq=0` leaves the interrupt out.
 5. **Two TFU jobs.** The TFU (texture formatting unit) copies an image from one memory layout to another. The test
    copies a 64x64 and a 1920x1080 image from rows into UIF, the tiled layout of textures and render targets, and
    looks for every pixel where Mesa's layout code (`v3d_tiling.c`) puts it. It also reports the megapixels a second.
@@ -856,7 +950,8 @@ took, and how often its thread was woken by the interrupt and by time (`v3d_quie
 
 - `v3d` builds on Darwin and maps its buffers through the stand-in for libdrm;
 - OSMesa makes its screen from `v3d` if the kernel has the `MiniV3D` service (`OSMESA_SOFTWARE=1`: never);
-- OSMesa takes an OpenGL ES profile (`OSMESA_ES_PROFILE`).
+- OSMesa takes an OpenGL ES profile (`OSMESA_ES_PROFILE`);
+- OSMesa makes a texture of an IOSurface (`glEGLImageTargetTexture2DOES` with the surface's ID).
 
 `userland/mesa/tvpi-drm` is the stand-in for libdrm. IOKit has no public framework in the tvOS SDK, so its calls are
 looked up in the device's copy at run time. A "sync file" is a descriptor of `/dev/null` with a job's number
@@ -864,7 +959,7 @@ remembered beside it.
 
 `tvpi-gltest` (`userland/mesa/gltest`) draws a cleared target, a triangle, a blended and a depth-tested square, a
 texture and its mipmaps, reads 15 pixels back and says what they are (`gltest:` lines). Then it times frames of
-1920x1080. libtvpi starts it once after each boot, from inside configd. `scripts/install-gl.sh` puts Mesa, the test
+1920x1080, and draws into an IOSurface (6 more pixels, read from the surface's memory). libtvpi starts it once after each boot, from inside configd. `scripts/install-gl.sh` puts Mesa, the test
 and libtvpi into a tvOS root that exists already (a disk image, or the USB stick's volume).
 
 ### Testing without a Pi
@@ -885,6 +980,24 @@ doesn't set them up again after a reset fails.
 | `scripts/test-gl.sh` | Mesa's `v3d` on the kernel driver: 97 list jobs, 3 TFU jobs, no buffer left behind | runs to its end |
 | `RPX_V3D_OOM_EVERY=3 scripts/test-gl.sh` | the binner given more memory 32 times | no job failed |
 | `RPX_V3D_HANG_AT=20 scripts/test-gl.sh` | a render job that never ends | one reset, the other jobs ran |
+| `scripts/test-wsgl.sh` | the window server on OpenGL ES, Mesa's software driver: the Home screen, a key | the pictures of the software renderer, but for the backdrops |
+| `WSGL=force scripts/test-wsgl.sh` | the window server on Mesa's `v3d` and the model: the display's IOSurfaces as the V3D's buffers, over 100 frames of jobs | backboardd started once, no job failed, no reset; the screen stays as it was (the model draws nothing) |
+| `WSGL=1 scripts/test-wsgl.sh` | the test pictures on the model, which draws nothing | both come out wrong, and the software renderer stays, as it must |
+| `scripts/test-usb-keyboard.sh` | 1920x1080 in two pages, CoreAnimation's software renderer: the Home screen, keys | PASS; the firmware model is told each page in 20-320 microseconds |
+| `WSGL=software WSGL_SWITCH=1 scripts/test-wsgl.sh` | the same display under OpenGL ES, then the key `G` | the Home screen under OpenGL ES, flipping; the first run's check for the Home screen coming back was wrong (fixed), the rerun not finished |
+
+QEMU's framebuffer is at most 2560 lines high, so the loader gets two pages of 1080 lines there and not the three
+it asks for first. With one page (a firmware that gives no more) the display draws into the page that is shown, as
+before; that was run too. QEMU has no HVS either: `patches/qemu-pi4-hvs.patch` puts a device there that reads as
+zeroes, so that the kernel's report of the display lists can run.
+
+On the Pi 4B (12 December 2026, `TVPI_GL=1`): the V3D's start-up check passed; `gltest` 21 of 21 pixels drawn
+by the V3D, among them 6 in an IOSurface's memory; both of the window server's test pictures right, and the window
+server on `CA::OGL::GLESContext` drawn by V3D 4.2.14.0. The loader got three pages of 1080 lines, the firmware
+showed each page it was told of (150-200 microseconds a flip), and in the firmware's HVS display list the
+framebuffer's address is word 5 of the plane. In the first minute no V3D job failed and there was no reset. Frames
+of the Home screen take 2-18 ms when little changes, 40-80 ms for a whole new screen; the processor's copy of
+each frame into a page is 5-6.5 ms of it.
 
 The model is this project's reading of Linux and Mesa, and it draws nothing. A pass in QEMU says the driver and
 Mesa do what they mean to. Whether the V3D draws what Mesa asks for, and how fast, only the Pi says: there the

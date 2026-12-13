@@ -1,6 +1,7 @@
 #!/bin/bash
 # Assemble the local Pi 4 USB-only disk. Never select or format physical media.
 # Input: a 256 MiB MBR boot image, raw HFSX tvOS root and a USB-enabled XNU.
+# USB_BOOTARGS: more boot-args for the loader, e.g. exec_env=backboardd:TVPI_GL=1 (the window server on the GPU).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 release=$RPX_ROOT/build/pi4-release
@@ -12,7 +13,7 @@ trap 'if [ -n "${disk:-}" ]; then hdiutil detach "$disk" || exit 1; fi; rm -rf "
 grep -aq 'usbroot: starting' "$kernel" || { echo "Rebuild XNU with USB root support first" >&2; exit 1; }
 mkfile -n 4k "$work/empty.img"
 make -C "$XOP/loader" BUILD_DIR="$work/obj" KERNEL="$kernel" PI4_SINGLE_CORE=0 TEST_ENTROPY=0 \
-  ROOTDEV=sd0 ROOT_IMAGE="$work/empty.img" BOOTARGS="-v usbroot=1 vnet=0 launchd_unsecure_cache=1" \
+  ROOTDEV=sd0 ROOT_IMAGE="$work/empty.img" BOOTARGS="-v usbroot=1 vnet=0 launchd_unsecure_cache=1 ${USB_BOOTARGS:-}" \
   IDENTITY="$RPX_ROOT/build/identity/identity.h" SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all
 cp "$release/pi4-usb-boot.img" "$work/boot.img"
 disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$work/boot.img" | awk 'NR==1{print $1}')

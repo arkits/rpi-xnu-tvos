@@ -6,6 +6,8 @@
 # patches/qemu-a72-nocrypto.patch: the Pi 4's A72 has no AES/SHA/PMULL instructions; QEMU's had them.
 # patches/qemu-pi4-v3d.patch: a small model of the Pi 4's V3D GPU (power, ident, MMU, TFU; control lists end without
 # drawing), for scripts/test-v3d.sh and scripts/test-gl.sh.
+# patches/qemu-pi4-hvs.patch: the Pi 4's display controller's registers read as zeroes instead of a bus error (the
+# kernel reports what the firmware's display lists are; QEMU has none).
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
 set -eu
 source "$(dirname "$0")/env.sh"
@@ -23,6 +25,9 @@ if ! grep -q RPX_XHCI "$D/qemu-$V/hw/arm/raspi4b.c"; then
 fi
 if [ ! -f "$D/qemu-$V/hw/misc/bcm2711_v3d.c" ]; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-v3d.patch"
+fi
+if ! grep -q bcm2711-hvs "$D/qemu-$V/hw/arm/raspi4b.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-hvs.patch"
 fi
 if ! grep -q rpi-xnu "$D/qemu-$V/target/arm/tcg/cpu64.c"; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-a72-nocrypto.patch"
