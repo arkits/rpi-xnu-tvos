@@ -1077,6 +1077,22 @@ summary of GL calls (about 900 characters) stopped the window server for 80 ms, 
 is now drained by a thread call of its own (`osfmk/console/serial_console.c`; `cons_sync=1`: as before), and a writer
 waits only when the ring is full. Before a panic's own lines, what is still in the ring is written out.
 
+**New V3D buffers.** On the Pi a new buffer took 7.2 ms on average and up to 32 ms (about 2 MB each), and the pool
+missed often: it held 135 buffers, 64 MB, of other sizes. In `bufferMake` and `mmuMap` (MiniV3D.cpp):
+- The V3D page table is filled one physically contiguous run at a time. `getPhysicalSegment()` searches the
+  descriptor from its start, and it was called for every 4 KiB page. In QEMU this step took 233 of 329 ms for 27
+  buffers, and now takes 2-4 ms in a report of hundreds. `v3d_ptcheck=1` checks every entry against the old
+  per-page lookup: 80,683 entries, none wrong.
+- A new buffer is not zeroed a second time. The VM's zero fill is already there, so only the cache flush is left.
+  `v3d_zerocheck=1` reads every new buffer: 514 buffers, all zeroes.
+- The pool gives the smallest buffer up to a quarter larger than asked, since Mesa keeps its own size. When the pool
+  is full, the oldest buffers are freed to make room, instead of the new one being refused.
+- The `v3d:` report splits a new buffer's time into pages (wiring), kernel mapping, cache flush and page table; then
+  the lock, the page-table fill and the V3D's TLB flush.
+
+In QEMU, `WSGL=force` with 30 moves: 535 buffers, 265 MB, 2.0 us per KB (it was 7.5): about 1 ms each, not 12.
+Most of what is left is the VM wiring the pages.
+
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the

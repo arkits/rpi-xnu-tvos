@@ -407,6 +407,53 @@ part2(const char *dir, int rounds)
 	}
 }
 
+/* part 4 (CRYPTOEMU_BENCH set): how fast the interpreter is on tvOS's functions, on this Mac */
+#include <mach/mach_time.h>
+static double
+now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)mach_absolute_time() * tb.numer / tb.denom;
+}
+
+static void
+part4(const char *dir)
+{
+	char path[1024];
+	void *jcc, *jz;
+	snprintf(path, sizeof path, "%s/libcorecrypto.dylib", dir);
+	uint8_t *cc = map_text(path, 0x223df7000, 0xac000, &jcc);
+	snprintf(path, sizeof path, "%s/libz.1.dylib", dir);
+	uint8_t *z = map_text(path, 0x223a01000, 0x10000, &jz);
+	static uint8_t in[65536], out[65536], key[256], st[64];
+	arc4random_buf(in, sizeof in);
+	arc4random_buf(key, sizeof key);
+	*(uint32_t *)(key + 0xf0) = 160;
+	struct { const char *name; uint64_t fn; uint64_t a0, a1, a2, a3; size_t bytes; } b[] = {
+		{ "AES-128 ECB, 1 block at a time", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), (uint64_t)key, 1, (uint64_t)in, (uint64_t)out, 16 },
+		{ "AES-128 ECB, 64 blocks", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), (uint64_t)key, 64, (uint64_t)in, (uint64_t)out, 1024 },
+		{ "SHA256, 64 blocks", (uint64_t)cc + (0x223dfdd10 - 0x223df7000), (uint64_t)st, 64, (uint64_t)in, 0, 4096 },
+		{ "SHA1, 64 blocks", (uint64_t)cc + (0x223dfc840 - 0x223df7000), (uint64_t)st, 64, (uint64_t)in, 0, 4096 },
+		{ "CRC32 fold, 4 KiB", (uint64_t)z + (0x223a066f0 - 0x223a01000), 0x12345678, (uint64_t)in, 4096, 0, 4096 },
+	};
+	for (unsigned k = 0; k < sizeof(b) / sizeof(b[0]); k++) {
+		unsigned count = 0, reps = 0;
+		int ok;
+		double t0 = now_ns(), t1;
+		do {
+			interpret(b[k].fn, b[k].a0, b[k].a1, b[k].a2, b[k].a3, &count, &ok);
+			reps++;
+			t1 = now_ns();
+		} while (t1 - t0 < 3e8);
+		double per = (t1 - t0) / reps;
+		printf("part 4: %-32s %6u instructions, %8.0f ns a call: %5.1f ns an instruction, %6.1f MB/s\n", b[k].name,
+		    count, per, per / count, b[k].bytes * 1e3 / per);
+	}
+}
+
 /* part 3: which instructions of the crypto functions would stop the interpreter? (decoded on a dummy state) */
 static uint8_t dummy[256];
 static int dummy_load(uint64_t a, void *to, size_t n) { (void)a; memset(to, 0, n); return 0; }
@@ -469,6 +516,9 @@ main(int argc, char **argv)
 	if (argc > 1) {
 		part2(argv[1], 300);
 		part3(argv[1], "crypto-words.txt");
+		if (getenv("CRYPTOEMU_BENCH")) {
+			part4(argv[1]);
+		}
 	}
 	printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
 	return fails != 0;
