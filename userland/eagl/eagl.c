@@ -536,6 +536,8 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 	}
 }
 
+static void pass_report(struct eagl *e);
+
 static void
 summary(struct eagl *e)
 {
@@ -552,6 +554,7 @@ summary(struct eagl *e)
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
 	}
+	pass_report(e);
 	/* tvpi: where the time inside GL went since the last summary, the twelve costliest entries */
 	{
 		uint64_t all = 0;
@@ -1279,6 +1282,84 @@ count_spans(struct eagl *e, GLenum mode, GLsizei count)
 	}
 }
 
+/*
+ * tvpi: the passes, for what the V3D is given to do: a pass is what is drawn into one framebuffer from the first draw or
+ * clear after it was bound (or its picture changed) on, which the V3D renders tile by tile over the viewport whatever is
+ * drawn (Mesa narrows it to the draws' bounds, but a clear is all of it). Counted by the viewport's area at the pass's
+ * start, since the last summary (summary()): passes, megapixels, and how many were cleared.
+ */
+static struct {
+	bool open;                      /* a pass has begun since the last bind */
+	bool cleared;                   /* ... and been cleared */
+	unsigned area;                  /* ... its viewport's pixels */
+	GLuint framebuffer, colour;     /* ... into what */
+	unsigned passes, cleared_passes, frames_at, most_in_frame, in_frame, frame;
+	unsigned by_size[5];            /* < 64 K pixels, < 256 K, < 1 M, < 2.5 M, more */
+	uint64_t pixels, cleared_pixels;
+} passes;
+
+static void
+pass_end(void)
+{
+	passes.open = false;
+}
+
+static void
+pass_note(struct eagl *e, bool clear)
+{
+	if (passes.open && (passes.framebuffer != e->framebuffer || passes.colour != e->colour)) {
+		passes.open = false;
+	}
+	if (!passes.open) {
+		GLint viewport[4] = { 0, 0, 0, 0 };
+		unsigned area;
+
+		glGetIntegerv(0x0ba2 /* GL_VIEWPORT */, viewport);
+		area = (unsigned)(viewport[2] > 0 ? viewport[2] : 0) * (unsigned)(viewport[3] > 0 ? viewport[3] : 0);
+		passes.open = true;
+		passes.framebuffer = e->framebuffer;
+		passes.colour = e->colour;
+		passes.cleared = false;
+		passes.area = area;
+		passes.passes++;
+		passes.pixels += area;
+		passes.by_size[area < 65536 ? 0 : area < 262144 ? 1 : area < 1048576 ? 2 : area < 2621440 ? 3 : 4]++;
+		if (passes.frame != e->frames) {
+			passes.frame = e->frames;
+			passes.in_frame = 0;
+		}
+		if (++passes.in_frame > passes.most_in_frame) {
+			passes.most_in_frame = passes.in_frame;
+		}
+	}
+	if (clear && !passes.cleared) {
+		passes.cleared = true;
+		passes.cleared_passes++;
+		passes.cleared_pixels += passes.area;
+	}
+}
+
+static void
+pass_report(struct eagl *e)
+{
+	unsigned frames = e->frames - passes.frames_at;
+
+	if (passes.passes == 0) {
+		return;
+	}
+	frames = frames ? frames : 1;
+	say("hakios-gl:   passes: %u in %u frames (%u.%u a frame, %u at most in one), %llu.%llu megapixels a frame by their "
+	    "viewports; by size: %u under 64 K pixels, %u under 256 K, %u under 1 M, %u under 2.5 M, %u over; %u cleared "
+	    "(%llu.%llu megapixels a frame)\n", passes.passes, frames, passes.passes / frames, passes.passes * 10 / frames % 10,
+	    passes.most_in_frame, passes.pixels / frames / 1000000, passes.pixels / frames / 100000 % 10, passes.by_size[0],
+	    passes.by_size[1], passes.by_size[2], passes.by_size[3], passes.by_size[4], passes.cleared_passes,
+	    passes.cleared_pixels / frames / 1000000, passes.cleared_pixels / frames / 100000 % 10);
+	passes.passes = passes.cleared_passes = passes.most_in_frame = 0;
+	passes.pixels = passes.cleared_pixels = 0;
+	memset(passes.by_size, 0, sizeof(passes.by_size));
+	passes.frames_at = e->frames;
+}
+
 /* Something is about to be drawn into the framebuffer that is bound. */
 static void
 drawing(struct eagl *e)
@@ -1286,6 +1367,7 @@ drawing(struct eagl *e)
 	struct image *image;
 
 	frame_begin(e);
+	pass_note(e, false);
 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
 		image->drawn = image->painted = true;
 		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
@@ -1332,6 +1414,7 @@ my_glClear(void *context, GLbitfield mask)
 
 	EAGL_ENTER(e, 0x58);
 	drawing(e);
+	pass_note(e, (mask & GL_COLOR_BUFFER_BIT) != 0);
 	e->clears++;
 	if (eagl_tracing) {
 		eagl_trace("glClear(%#x)\n", mask);
@@ -3641,6 +3724,9 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 	}
 	clear_now(e);                   /* (a clear put off is of what was drawn into until now) */
 	glBindFramebuffer(target, framebuffer);
+	if (target != GL_READ_FRAMEBUFFER) {
+		pass_end();
+	}
 	if (target == GL_READ_FRAMEBUFFER) {
 		EAGL_LEAVE(e, 0x1508);
 		return;                 /* (not what is drawn into) */
@@ -3676,6 +3762,7 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	clear_now(e);
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
+		pass_end();
 	}
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
