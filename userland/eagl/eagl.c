@@ -4340,6 +4340,15 @@ install(void)
 		}
 	}
 
+	/*
+	 * Mesa's shader cache as a file for each shader, not its database (the default): the database opens its two files
+	 * for writing, locks them and closes them at every lookup, and on the Pi's USB root the close is slow -- 22.6% of
+	 * the GL thread's time while the Home screen scrolled, glLinkProgram up to 221 ms (shader_cache_read_program_metadata).
+	 * A file for each: opened to read, read and closed; new ones written by the cache's own thread. Still from boot to
+	 * boot. glenv=MESA_DISK_CACHE_MULTI_FILE=0 for the database again.
+	 */
+	setenv("MESA_DISK_CACHE_MULTI_FILE", "1", 0);
+
 	if (class == Nil) {
 		say("hakios-gl: this program has no EAGLContext: nothing to do\n");
 		return;

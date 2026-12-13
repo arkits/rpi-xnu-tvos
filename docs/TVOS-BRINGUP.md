@@ -1143,6 +1143,13 @@ swaps waited 52-82 ms for the GPU, not 250 ms (the timeout).
 (Tried first and dropped: raising `shownReading` after the swap's GPU wait instead of before it. It changed nothing:
 the copy that waited wasn't the swap's own.)
 
+**Mesa's shader cache, a file for each shader.** Next on the Pi, after that: 22.6% of the GL thread's time in
+`close()`, from Mesa's shader cache database (the default): at every lookup it opens its two files for writing, locks
+them and closes them, and on the USB root the close is slow (`glLinkProgram` up to 221 ms; 12% more waiting for the
+database's lock). eagl now sets `MESA_DISK_CACHE_MULTI_FILE=1` before Mesa starts: a lookup opens one file to read.
+QEMU never showed it (its disk is fast): there the database's frames went from 43 profile lines to none, and the
+Home screen came up as before. `glenv=MESA_DISK_CACHE_MULTI_FILE=0` for the database again.
+
 **Not done yet: the second GPU copy.** eagl still copies each frame from its texture into CoreAnimation's own
 surface at the frame's end (`target_to_surface`, the "mirror"), and the display copy above comes after that every
 time (`hakios-gl: frames A-B: N frames into the display by the GPU (0 of them before the frame's end)`). If nothing
