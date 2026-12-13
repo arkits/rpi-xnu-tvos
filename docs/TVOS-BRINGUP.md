@@ -766,22 +766,48 @@ were not tried.
 ## 25. The Pi 4's GPU
 
 tvOS draws the Home screen on the CPU because nothing drives the Pi 4's GPU, a Broadcom V3D 4.2 ("VideoCore VI").
-The plan is OpenGL ES, which CoreAnimation still knows how to use, and not Metal:
+The plan is OpenGL ES and not Metal: Mesa has an OpenGL ES driver for this GPU, while a Metal device is a whole
+Metal implementation with a compiler from Apple's AIR (HakiOS has one, written for the Adreno).
 
 | Piece | What it is | State |
 |---|---|---|
-| Kernel driver | `iokit/Kernel/MiniV3D.cpp`, after Linux's `drivers/gpu/drm/v3d` | first steps, below |
-| Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS | not yet |
-| A stand-in for libdrm | Mesa's Linux requests as IOKit calls (HakiOS has one for Adreno) | not yet |
+| Kernel driver | `iokit/Kernel/MiniV3D.cpp`, after Linux's `drivers/gpu/drm/v3d` | works in QEMU; not yet run on a Pi |
+| A stand-in for libdrm | `userland/mesa/tvpi-drm`: Mesa's Linux requests as IOKit calls | works in QEMU |
+| Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS (`scripts/build-mesa.sh`) | works in QEMU; not yet run on a Pi |
+| A test | `userland/mesa/gltest`: draws with OpenGL ES and checks pixels | passes with Mesa's software driver |
 | EAGL | HakiOS's `eagl.c`: CoreAnimation's OpenGL ES calls to Mesa | not yet |
+| The window server on OpenGL ES | a change to QuartzCore inside backboardd (below) | not yet; not tried |
+
+#### What tvOS 26.4's CoreAnimation can still do with OpenGL ES
+
+Read off QuartzCore 1195.9 from the shared cache (`ipsw dyld extract`, `llvm-objdump`):
+
+- The OpenGL ES renderer is still there: `CA::OGL::GLESContext` is a full `CA::OGL::Context`, with the window
+  server's own entries (`make_buffer_current(CA::WindowServer::Surface*)`, `release_display_surface`,
+  `create_surface_from_iosurface`). It draws through the table that `-[EAGLContext getMacroContextPrivate]`
+  returns, and the two offsets looked at (`glFinish` 0x2d0, `glGetString` 0x3b0) are the ones in HakiOS's
+  `eagl_slots.txt` for iOS 16.5. The system still has `OpenGLES.framework`.
+- The window server no longer asks for it. `CA::WindowServer::AccelServer::renderer()` calls
+  `CAMetalContextCreate` and `CA::OGL::new_metal_context` and nothing else; with no Metal device it has no
+  renderer and `render_update` goes to the software path, which is what the Pi does today. The static
+  `gles_new_context` is only reached from `CARenderOGLNew` (`+[CARenderer rendererWithEAGLContext:options:]`).
+  In iOS 16.5, which HakiOS's EAGL was written for, the window server fell back to OpenGL ES by itself.
+
+So EAGL alone does not put the Home screen on the GPU here. The window server has to be made to build its
+renderer on a `GLESContext`: `renderer()` changed in memory inside backboardd (libtvpi is already loaded there) so
+that it calls `gles_new_context` with our `EAGLContext` where it calls `new_metal_context`. Outside the Metal
+context class, few functions of the window server call Metal directly (`AccelServer::renderer`,
+`VirtualServer::renderer`, `IOMFBDisplay::get_ctx`, `WindowServer::IOSurface::allocate_iosurface`); the rest goes
+through `CA::OGL::Context`. Whether that is enough is not known until it is tried. It can be tried in QEMU with
+Mesa's software driver under EAGL, since the path from CoreAnimation to Mesa is the same for both drivers.
 
 The target is 1080p at 60 frames a second, drawn by the GPU. The V3D cannot fill a 4K screen 60 times a second;
 the display hardware (the HVS) can scale 1080p to 4K for free.
 
-### First steps of the driver
+### The kernel driver
 
-`MiniV3D.cpp` runs once, 20 s after IOKit starts (`v3d_wait=N`), and writes `v3d:` lines to the console, one before
-each step. `v3d=0` leaves the GPU alone.
+`MiniV3D.cpp` starts 20 s after IOKit (`v3d_wait=N`) and writes `v3d:` lines to the console, one before each step.
+`v3d=0` leaves the GPU alone.
 
 1. **Power.** As Linux's `bcm2835_asb_power_on()` does on the BCM2711:
    - the V3D's clock in the clock manager (`CM_V3DCTL` at 0xfe101038), and the firmware asked for it at its maximum
@@ -793,21 +819,73 @@ each step. `v3d=0` leaves the GPU alone.
    a TFU and an MMU.
 3. **The MMU.** The V3D reaches memory only through its own MMU: one table of 4 KiB pages for its 4 GiB of
    addresses, 4 MiB in one piece. An entry is the physical page number with bit 28 (valid) and bit 29 (writable).
-4. **Two TFU jobs.** The TFU (texture formatting unit) copies an image from one memory layout to another. The test
+   Every program's buffers are in the one table, as with Linux.
+4. **The interrupt.** SPI 74. The handler has the interrupt controller keep the line quiet and wakes the driver's
+   thread, which reads the status registers and lets the line through again before it next waits. The thread also
+   looks every millisecond (`v3d_poll_ms=N`), so a missing interrupt costs time and not correctness. `v3d_irq=0`
+   leaves the interrupt out.
+5. **Two TFU jobs.** The TFU (texture formatting unit) copies an image from one memory layout to another. The test
    copies a 64x64 and a 1920x1080 image from rows into UIF, the tiled layout of textures and render targets, and
    looks for every pixel where Mesa's layout code (`v3d_tiling.c`) puts it. It also reports the megapixels a second.
+   The buffers and the jobs are made as a program's are.
+6. **The service.** `MiniV3D`, only if all of the above worked. Its last line is `v3d: PASS` or `v3d: FAIL`.
 
-The V3D doesn't see the CPU's caches, so the driver flushes the memory they share around each job. QEMU has no
-caches, so a missing flush would show only on the Pi.
+What the service offers is Linux's v3d interface (`include/uapi/drm/v3d_drm.h`). A request's number is the selector
+of the user client's call, and its structure the call's.
+
+- **Buffers.** Pages from anywhere, wired, with a V3D address (a multiple of 128 KiB) for as long as they exist. A
+  program maps one as the client memory whose type is the buffer's handle. The CPU doesn't cache them
+  (write-combined, as Linux has them), because the V3D doesn't see the CPU's caches. A new buffer's zeroes are
+  pushed out of the cache first.
+- **Jobs.** One queue for all programs, run in order by one thread: control lists (the binner if there is a list
+  for it, then the renderer) or a TFU job. A binner that runs out of memory gets 256 KiB more, kept until the
+  renderer has read it. A job that makes no progress for half a second is given up and the V3D is reset: off, on,
+  and its registers set up again.
+- **Syncobjs.** A syncobj holds the number of the job that named it as its `out_sync`. Jobs end in order, so
+  waiting for a job is waiting for the count of jobs done to reach its number.
+- **Not offered:** compute jobs, performance counters, several syncobjs to a job, jobs for the CPU. Mesa then
+  offers OpenGL ES 3.0 and not 3.1.
+
+Every ten seconds that jobs ran, the driver writes a line with their count, the time the binner and the renderer
+took, and how often its thread was woken by the interrupt and by time (`v3d_quiet=1`: no such lines).
+
+### Mesa
+
+`scripts/build-mesa.sh` builds Mesa 25.0.7 for tvOS: `libOSMesa.8.dylib` with the software driver (softpipe) and
+`v3d`. `userland/mesa/v3d-darwin.patch` is what Mesa needs changed:
+
+- `v3d` builds on Darwin and maps its buffers through the stand-in for libdrm;
+- OSMesa makes its screen from `v3d` if the kernel has the `MiniV3D` service (`OSMESA_SOFTWARE=1`: never);
+- OSMesa takes an OpenGL ES profile (`OSMESA_ES_PROFILE`).
+
+`userland/mesa/tvpi-drm` is the stand-in for libdrm. IOKit has no public framework in the tvOS SDK, so its calls are
+looked up in the device's copy at run time. A "sync file" is a descriptor of `/dev/null` with a job's number
+remembered beside it.
+
+`tvpi-gltest` (`userland/mesa/gltest`) draws a cleared target, a triangle, a blended and a depth-tested square, a
+texture and its mipmaps, reads 15 pixels back and says what they are (`gltest:` lines). Then it times frames of
+1920x1080. libtvpi starts it once after each boot, from inside configd. `scripts/install-gl.sh` puts Mesa, the test
+and libtvpi into a tvOS root that exists already (a disk image, or the USB stick's volume).
 
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the
-MMU's page-table walk and TFU copies of 32-bit pixels. A register read while the V3D is off returns `deadbeef` and
-is logged. Control lists (binning and rendering) aren't modelled.
+MMU's page-table walk, TFU copies of 32-bit pixels, and the interrupt. A register read while the V3D is off returns
+`deadbeef` and is logged. Control lists aren't run: a list ends 300 microseconds after it is started
+(`RPX_V3D_JOB_US`) and nothing is drawn. The model forgets its registers when it is powered off, so a driver that
+doesn't set them up again after a reset fails.
 
-`scripts/test-v3d.sh` boots the USB image and waits for `v3d: PASS`. `V3D_BREAK=1` skips the bridges and
-`V3D_BREAK=2` maps the TFU's destination read-only; both must end in `FAIL`, and do.
+| Test | What it shows | Result |
+|---|---|---|
+| `scripts/test-v3d.sh` | power, ident, MMU, two TFU jobs through the queue | PASS |
+| `V3D_BREAK=1` (bridges not started) | a failure is reported as one | FAIL, as it must |
+| `V3D_BREAK=2` (TFU destination read-only) | the MMU's complaint, the reset after it | FAIL, as it must |
+| `RPX_V3D_JOB_US=20500 V3D_ARGS=v3d_poll_ms=300` | the interrupt alone ends a job: 24 ms, and 303 ms with `v3d_irq=0` | PASS |
+| `GL_SOFTWARE=1 scripts/test-gl.sh` | Mesa and the test inside tvOS, drawn in software | 15 of 15 pixels |
+| `scripts/test-gl.sh` | Mesa's `v3d` on the kernel driver: 97 list jobs, 3 TFU jobs, no buffer left behind | runs to its end |
+| `RPX_V3D_OOM_EVERY=3 scripts/test-gl.sh` | the binner given more memory 32 times | no job failed |
+| `RPX_V3D_HANG_AT=20 scripts/test-gl.sh` | a render job that never ends | one reset, the other jobs ran |
 
-The model is this project's reading of Linux and Mesa. A pass in QEMU says the driver does what it means to. Only
-the Pi says whether the meaning is right.
+The model is this project's reading of Linux and Mesa, and it draws nothing. A pass in QEMU says the driver and
+Mesa do what they mean to. Whether the V3D draws what Mesa asks for, and how fast, only the Pi says: there the
+`gltest:` lines carry the pixels and the frame times.

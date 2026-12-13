@@ -79,6 +79,12 @@ done
 "$RPX_ROOT/userland/libtvpi/build.sh" "$RPX_ROOT/build/userland/libtvpi.dylib" >/dev/null
 mkdir -p "$R/usr/local/lib"; cp "$RPX_ROOT/build/userland/libtvpi.dylib" "$R/usr/local/lib/"
 own 0 0 usr/local/lib/libtvpi.dylib
+# Mesa's OpenGL ES and its test, if scripts/build-mesa.sh has built them (libtvpi starts the test once after a boot)
+if [ -f "$RPX_ROOT/build/userland/libOSMesa.8.dylib" ] && [ -f "$RPX_ROOT/build/userland/tvpi-gltest" ]; then
+  mkdir -p "$R/usr/local/bin"
+  cp "$RPX_ROOT/build/userland/libOSMesa.8.dylib" "$R/usr/local/lib/"; own 0 0 usr/local/lib/libOSMesa.8.dylib
+  cp "$RPX_ROOT/build/userland/tvpi-gltest" "$R/usr/local/bin/"; own 0 0 usr/local/bin/tvpi-gltest
+fi
 # HelloTV.app: an app of our own (userland/hello), in /Applications beside Apple's. HELLO=0 leaves it out.
 rm -rf "$R/Applications/HelloTV.app"
 if [ "${HELLO:-1}" = 1 ]; then

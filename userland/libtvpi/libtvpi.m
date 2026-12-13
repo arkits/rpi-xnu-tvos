@@ -1070,6 +1070,58 @@ configd_publish_en0(int tries_left)
 	CFRelease(store);
 }
 
+/*
+ * The GPU's test (userland/mesa/gltest: OpenGL ES through Mesa, on the Pi 4's V3D if the kernel offers it), started
+ * once after each boot if it is installed (it writes to the console). configd is only where it is started from:
+ * a daemon that libtvpi is in and that starts early. Its TVPI_GL_* variables go to the test (boot-arg
+ * exec_env=configd:TVPI_GL_SOFTWARE=1 has it draw in software).
+ */
+#include <sys/sysctl.h>
+
+/* spawn.h's, which the tvOS SDK declares unavailable; libSystem has it */
+extern int posix_spawn(pid_t *pid, const char *path, const void *actions, const void *attributes, char *const arguments[],
+    char *const environment[]);
+
+static void
+gl_test_start(void)
+{
+	static const char test[] = "/usr/local/bin/tvpi-gltest", mark[] = "/private/var/tmp/.tvpi-gltest";
+	extern char **environ;
+	char boot[64] = "", ran[64] = "";
+	size_t size = sizeof(boot) - 1;
+	char *arguments[] = { (char *)test, NULL }, *environment[16];
+	unsigned count = 0;
+	pid_t pid = 0;
+	int fd, error;
+
+	if (access(test, X_OK) != 0) {
+		return;
+	}
+	/* (once: configd may be started more than once in a boot) */
+	(void)sysctlbyname("kern.bootsessionuuid", boot, &size, NULL, 0);
+	fd = open(mark, O_RDONLY);
+	if (fd >= 0) {
+		(void)read(fd, ran, sizeof(ran) - 1);
+		close(fd);
+		if (boot[0] != 0 && strcmp(boot, ran) == 0) {
+			return;
+		}
+	}
+	fd = open(mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, boot, strlen(boot));
+		close(fd);
+	}
+	for (char **e = environ; *e != NULL && count < 15; e++) {
+		if (strncmp(*e, "TVPI_GL_", 8) == 0) {
+			environment[count++] = *e;
+		}
+	}
+	environment[count] = NULL;
+	error = posix_spawn(&pid, test, NULL, NULL, arguments, environment);
+	fprintf(stderr, "libtvpi: configd: %s: %s (pid %d)\n", test, error == 0 ? "started" : strerror(error), pid);
+}
+
 __attribute__((constructor))
 static void
 libtvpi_configd_init(void)
@@ -1077,6 +1129,7 @@ libtvpi_configd_init(void)
 	if (strcmp(getprogname(), "configd") != 0) {
 		return;
 	}
+	gl_test_start();
 	/* after configd's plugins have started; the kernel configures en0 a second after it boots */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
 		configd_publish_en0(30);

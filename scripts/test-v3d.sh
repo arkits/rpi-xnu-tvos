@@ -15,7 +15,7 @@ mkdir -p "$out"; rm -f "$out"/{serial.log,m.sock,serial.sock}
 mkfile -n 4k "$out/empty.img"
 make -C "$XOP/loader" BUILD_DIR="$out/obj" PI4_SINGLE_CORE=0 TEST_ENTROPY=1 \
   ROOT_IMAGE="$out/empty.img" ROOTDEV=sd0 IDENTITY="$RPX_ROOT/build/identity/identity.h" \
-  BOOTARGS="-v usbroot=2 vnet=0 launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 v3d_wait=${V3D_WAIT:-5} v3d_break=${V3D_BREAK:-0}" \
+  BOOTARGS="-v usbroot=2 vnet=0 launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 v3d_wait=${V3D_WAIT:-5} v3d_break=${V3D_BREAK:-0} ${V3D_ARGS:-}" \
   SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all >"$out/make.log" 2>&1
 export RPX_XHCI=1 RPX_GIC_SECURITY=1 RPX_RASPI4B_REV=0xc03114
 M=$out/m.sock; L=$out/serial.log

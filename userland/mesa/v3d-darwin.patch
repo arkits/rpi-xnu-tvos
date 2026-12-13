@@ -1,0 +1,223 @@
+diff --git a/include/GL/osmesa.h b/include/GL/osmesa.h
+index 5d15f0b..4db125a 100644
+--- a/include/GL/osmesa.h
++++ b/include/GL/osmesa.h
+@@ -104,6 +104,8 @@ extern "C" {
+ #define OSMESA_PROFILE               0x33
+ #define OSMESA_CORE_PROFILE          0x34
+ #define OSMESA_COMPAT_PROFILE        0x35
++/* rpi-xnu: OpenGL ES, of the major version asked for (2 or 3) */
++#define OSMESA_ES_PROFILE            0x38
+ #define OSMESA_CONTEXT_MAJOR_VERSION 0x36
+ #define OSMESA_CONTEXT_MINOR_VERSION 0x37
+ 
+diff --git a/meson.build b/meson.build
+index 095aec5..234f061 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1716,7 +1716,14 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
+-if dep_libdrm.found()
++if host_machine.system() == 'darwin' and with_gallium_v3d
++  # No DRM on this system: v3d's requests go to the kernel's driver through a stand-in for libdrm (src/tvpi-drm,
++  # put there by rpi-xnu's scripts/build-mesa.sh; its one source file is built with v3d's winsys).
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/tvpi-drm'),
++    link_args : ['-framework', 'CoreFoundation'],
++  )
++elif dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+     with_gallium_drisw_kms = true
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index 76c7a6c..541c354 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -206,7 +206,11 @@ v3d_bo_free(struct v3d_bo *bo)
+                 } else
+ #endif
+                 {
++#ifdef __APPLE__
++                        tvpi_drm_unmap(screen->fd, bo->handle, bo->map);
++#else
+                         munmap(bo->map, bo->size);
++#endif
+                         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+                 }
+         }
+@@ -523,8 +527,15 @@ v3d_bo_map_unsynchronized(struct v3d_bo *bo)
+                 abort();
+         }
+ 
++#ifdef __APPLE__
++        /* (a buffer's memory is the client memory of its handle: src/tvpi-drm) */
++        bo->map = tvpi_drm_map(bo->screen->fd, bo->handle, bo->size);
++        if (bo->map == NULL)
++                bo->map = MAP_FAILED;
++#else
+         bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        bo->screen->fd, offset);
++#endif
+         if (bo->map == MAP_FAILED) {
+                 fprintf(stderr, "mmap of bo %d (offset 0x%016llx, size %d) failed\n",
+                         bo->handle, (long long)offset, bo->size);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 5abd6ee..527d29e 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -22,7 +22,20 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#ifdef __APPLE__
++#include <stdint.h>
++#include "util/os_misc.h"
++/* (Linux's sysinfo(), of which the total of memory is used) */
++struct sysinfo { uint64_t totalram; };
++static inline void
++sysinfo(struct sysinfo *si)
++{
++        si->totalram = 0;
++        os_get_total_physical_memory(&si->totalram);
++}
++#else
+ #include <sys/sysinfo.h>
++#endif
+ 
+ #include "common/v3d_device_info.h"
+ #include "common/v3d_limits.h"
+@@ -830,9 +843,13 @@ v3d_screen_get_compatible_tlb_format(struct pipe_screen *screen,
+ static struct disk_cache *
+ v3d_screen_get_disk_shader_cache(struct pipe_screen *pscreen)
+ {
++#ifdef ENABLE_SHADER_CACHE
+         struct v3d_screen *screen = v3d_screen(pscreen);
+ 
+         return screen->disk_cache;
++#else
++        return NULL;
++#endif
+ }
+ 
+ static int
+diff --git a/src/gallium/frontends/osmesa/osmesa.c b/src/gallium/frontends/osmesa/osmesa.c
+index 6d61677..506c5b9 100644
+--- a/src/gallium/frontends/osmesa/osmesa.c
++++ b/src/gallium/frontends/osmesa/osmesa.c
+@@ -615,7 +615,8 @@ OSMesaCreateContextAttribs(const int *attribList, OSMesaContext sharelist)
+       case OSMESA_PROFILE:
+          profile = attribList[i+1];
+          if (profile != OSMESA_CORE_PROFILE &&
+-             profile != OSMESA_COMPAT_PROFILE)
++             profile != OSMESA_COMPAT_PROFILE &&
++             profile != OSMESA_ES_PROFILE)
+             return NULL;
+          break;
+       case OSMESA_CONTEXT_MAJOR_VERSION:
+@@ -662,8 +663,8 @@ OSMesaCreateContextAttribs(const int *attribList, OSMesaContext sharelist)
+     * Create the rendering context
+     */
+    memset(&attribs, 0, sizeof(attribs));
+-   attribs.profile = (profile == OSMESA_CORE_PROFILE)
+-      ? API_OPENGL_CORE : API_OPENGL_COMPAT;
++   attribs.profile = (profile == OSMESA_CORE_PROFILE) ? API_OPENGL_CORE :
++      (profile == OSMESA_ES_PROFILE) ? API_OPENGLES2 : API_OPENGL_COMPAT;
+    attribs.major = version_major;
+    attribs.minor = version_minor;
+    attribs.flags = 0;  /* ST_CONTEXT_FLAG_x */
+diff --git a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+index 3c37161..5f6b68e 100644
+--- a/src/gallium/targets/osmesa/meson.build
++++ b/src/gallium/targets/osmesa/meson.build
+@@ -39,6 +39,7 @@ libosmesa = shared_library(
+   ],
+   dependencies : [
+     dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    driver_v3d, dep_libdrm, idep_xmlconfig,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff --git a/src/gallium/targets/osmesa/osmesa_target.c b/src/gallium/targets/osmesa/osmesa_target.c
+index 25985dd..213ae26 100644
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -26,6 +26,45 @@
+ 
+ #include "sw/null/null_sw_winsys.h"
+ 
++#ifdef GALLIUM_V3D
++#include "v3d/drm/v3d_drm_public.h"
++#include "util/driconf.h"
++#include "util/u_debug.h"
++#include "util/xmlconfig.h"
++#include <unistd.h>
++#include <xf86drm.h>
++
++static const driOptionDescription v3d_options[] = {
++#include "v3d/driinfo_v3d.h"
++};
++
++/*
++ * The GPU's driver, where the kernel has a GPU to drive (rpi-xnu: the Raspberry Pi 4's V3D, through src/tvpi-drm);
++ * NULL: none, or OSMESA_SOFTWARE=1 asks for the software driver.
++ */
++static struct pipe_screen *
++osmesa_create_gpu_screen(void)
++{
++   static driOptionCache info, cache;
++   static struct pipe_screen_config config;
++   struct pipe_screen *screen;
++   int fd;
++
++   if (debug_get_bool_option("OSMESA_SOFTWARE", false))
++      return NULL;
++   fd = drmOpenWithType("v3d", NULL, DRM_NODE_RENDER);
++   if (fd < 0)
++      return NULL;
++   driParseOptionInfo(&info, v3d_options, ARRAY_SIZE(v3d_options));
++   driParseConfigFiles(&cache, &info, 0, "v3d", NULL, NULL, NULL, 0, NULL, 0);
++   config.options = &cache;
++   config.options_info = &info;
++   screen = v3d_drm_screen_create(fd, &config);
++   close(fd);   /* (the screen keeps a copy) */
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++#endif
++
+ 
+ struct pipe_screen *
+ osmesa_create_screen(void);
+@@ -37,6 +76,12 @@ osmesa_create_screen(void)
+    struct sw_winsys *winsys;
+    struct pipe_screen *screen;
+ 
++#ifdef GALLIUM_V3D
++   screen = osmesa_create_gpu_screen();
++   if (screen)
++      return screen;
++#endif
++
+    /* We use a null software winsys since we always just render to ordinary
+     * driver resources.
+     */
+diff --git a/src/gallium/winsys/v3d/drm/meson.build b/src/gallium/winsys/v3d/drm/meson.build
+index 6c62782..0d479b9 100644
+--- a/src/gallium/winsys/v3d/drm/meson.build
++++ b/src/gallium/winsys/v3d/drm/meson.build
+@@ -3,11 +3,12 @@
+ 
+ libv3dwinsys = static_library(
+   'v3dwinsys',
+-  files('v3d_drm_winsys.c'),
++  [files('v3d_drm_winsys.c'),
++   host_machine.system() == 'darwin' ? files('../../../../tvpi-drm/tvpi_drm.c') : []],
+   include_directories : [
+     inc_src, inc_include,
+     inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+   ],
+   gnu_symbol_visibility : 'hidden',
+-  dependencies : idep_mesautil,
++  dependencies : [idep_mesautil, dep_libdrm],
+ )

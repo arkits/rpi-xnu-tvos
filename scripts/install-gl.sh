@@ -1,0 +1,35 @@
+#!/bin/bash
+# Put the OpenGL ES pieces into a tvOS root that exists already: Mesa (libOSMesa.8.dylib), its test (tvpi-gltest) and
+# libtvpi, which starts the test once after each boot. scripts/build-mesa.sh builds the first two.
+# usage: install-gl.sh ROOT      a mounted tvOS volume (the USB stick's: /Volumes/tvOS)
+#        install-gl.sh IMAGE     a disk image whose second partition is the tvOS root (build/usb-only/pi4-tvos-usb.img)
+# A file that is there already and the same is left alone.
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+T=${1:?usage: install-gl.sh ROOT|IMAGE}
+U=$RPX_ROOT/build/userland
+"$RPX_ROOT/userland/libtvpi/build.sh" "$U/libtvpi.dylib" >/dev/null
+for f in libOSMesa.8.dylib tvpi-gltest libtvpi.dylib; do
+  [ -f "$U/$f" ] || { echo "missing $U/$f: run scripts/build-mesa.sh" >&2; exit 1; }
+done
+disk=
+if [ -f "$T" ]; then
+  if pgrep -f "qemu-system-aarch64.*$(basename "$T")" >/dev/null; then echo "a QEMU is running on $T: stop it first" >&2; exit 1; fi
+  disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$T" | awk 'NR==1{print $1}')
+  [[ $disk =~ ^/dev/disk[0-9]+$ ]] || exit 1
+  R=$(mktemp -d "$RPX_ROOT/build/gl-root.XXXXXX")
+  trap 'diskutil unmount "$R" >/dev/null 2>&1 || true; hdiutil detach "$disk" >/dev/null || true; rmdir "$R" 2>/dev/null || true' EXIT
+  diskutil mount -mountPoint "$R" "${disk}s2" >/dev/null
+else
+  R=$T
+fi
+[ -f "$R/System/Library/CoreServices/SystemVersion.plist" ] || { echo "no tvOS root at $R" >&2; exit 1; }
+put() {
+  mkdir -p "$R/$2"
+  if cmp -s "$U/$1" "$R/$2/$1"; then echo "  $2/$1: the same"; else cp -X "$U/$1" "$R/$2/$1"; chmod 755 "$R/$2/$1"; echo "  $2/$1: installed"; fi
+}
+put libOSMesa.8.dylib usr/local/lib
+put libtvpi.dylib usr/local/lib
+put tvpi-gltest usr/local/bin
+sync
+echo "installed into $T"

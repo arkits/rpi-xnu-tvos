@@ -4,7 +4,8 @@
 # one register access per 4 bytes -- the difference between minutes and seconds of disk reading under HVF.
 # patches/qemu-hvf-dirty.patch: a guest write to the last page of RAM (the framebuffer's) crashed QEMU under HVF.
 # patches/qemu-a72-nocrypto.patch: the Pi 4's A72 has no AES/SHA/PMULL instructions; QEMU's had them.
-# patches/qemu-pi4-v3d.patch: a small model of the Pi 4's V3D GPU (power, ident, MMU, TFU), for scripts/test-v3d.sh.
+# patches/qemu-pi4-v3d.patch: a small model of the Pi 4's V3D GPU (power, ident, MMU, TFU; control lists end without
+# drawing), for scripts/test-v3d.sh and scripts/test-gl.sh.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
 set -eu
 source "$(dirname "$0")/env.sh"

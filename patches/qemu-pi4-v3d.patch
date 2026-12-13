@@ -67,12 +67,13 @@
  system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
 --- /dev/null
 +++ b/hw/misc/bcm2711_v3d.c
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,470 @@
 +/*
 + * rpi-xnu: a small model of the BCM2711's V3D 4.2 GPU, enough to check a driver's first steps:
 + * the power and bridge sequence, the ident registers, the MMU's page table and the TFU (the
 + * texture formatting unit, which copies an image from one memory layout to another).
-+ * Control lists (binning and rendering) are not modelled: a write that would start one is logged.
++ * Control lists (binning and rendering) are not run: a list ends some time after it is started
++ * (RPX_V3D_JOB_US microseconds, 300), as a TFU job does, and nothing is drawn.
 + *
 + * Register layout after Linux's drivers/gpu/drm/v3d/v3d_regs.h, image layouts after Mesa's
 + * src/broadcom/common/v3d_tiling.c.
@@ -83,6 +84,7 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/module.h"
++#include "qemu/timer.h"
 +#include "hw/core/sysbus.h"
 +#include "hw/core/irq.h"
 +#include "system/address-spaces.h"
@@ -111,8 +113,44 @@
 +    uint32_t mmu_ctl, mmu_pt, mmu_illegal, mmuc, vio_addr, vio_id;
 +    uint32_t tfu_cs, tfu_su, tfu_icfg, tfu_iia, tfu_ica, tfu_iis, tfu_iua, tfu_ioa, tfu_ios, tfu_coef[4];
 +    uint32_t l2tflsta, l2tflend, l2tcactl, slcactl;
-+    uint64_t tfu_jobs;
++    uint32_t ctqba[2], ctca[2], ct0qts, ct0qma, ct0qms, bpoa, bpos;
++    bool bin_wants_memory;              /* the binner has said OUTOMEM, and ends when it is given some */
++    QEMUTimer *later;                   /* a job's end: these status bits, then */
++    uint32_t later_hub, later_core;
++    uint64_t tfu_jobs, bin_jobs, render_jobs, resets;
 +};
++
++/*
++ * Control lists are not run: a list ends the moment it is started, and nothing is drawn. For the driver's other
++ * paths, by environment: RPX_V3D_OOM_EVERY=N (every Nth binner job wants more memory before it ends),
++ * RPX_V3D_HANG_AT=N (the Nth render job never ends).
++ */
++static unsigned v3d_env(const char *name)
++{
++    const char *v = getenv(name);
++    return v ? strtoul(v, NULL, 0) : 0;
++}
++
++static void v3d_irq(BCM2711V3DState *s);
++
++static void v3d_later_cb(void *opaque)
++{
++    BCM2711V3DState *s = opaque;
++
++    s->hub_sts |= s->later_hub;
++    s->core_sts |= s->later_core;
++    s->later_hub = s->later_core = 0;
++    v3d_irq(s);
++}
++
++static void v3d_later(BCM2711V3DState *s, uint32_t hub, uint32_t core)
++{
++    const char *us = getenv("RPX_V3D_JOB_US");
++
++    s->later_hub |= hub;
++    s->later_core |= core;
++    timer_mod(s->later, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (us ? strtoul(us, NULL, 0) : 300) * 1000ull);
++}
 +
 +static bool v3d_on(BCM2711V3DState *s, const char *what, hwaddr offset)
 +{
@@ -206,8 +244,10 @@
 +
 +    s->tfu_jobs++;
 +    if (ttype != 4 || nummm || (ifmt != 0 && ifmt < 11) || ofmt < 3 || (s->tfu_coef[0] >> 31) || !w || !h) {
-+        fprintf(stderr, "bcm2711_v3d: TFU job not modelled (ICFG %x IOA %x IOS %x): no completion\n",
++        /* (mipmaps, other pixel formats: the job ends as a control list does, with nothing written) */
++        fprintf(stderr, "bcm2711_v3d: TFU job not modelled (ICFG %x IOA %x IOS %x): it ends, nothing is written\n",
 +                s->tfu_icfg, s->tfu_ioa, s->tfu_ios);
++        v3d_later(s, HUB_INT_TFUC, 0);
 +        return;
 +    }
 +    for (uint32_t y = 0; y < h && ok; y++) {
@@ -219,7 +259,7 @@
 +        }
 +    }
 +    if (ok) {
-+        s->hub_sts |= HUB_INT_TFUC;
++        v3d_later(s, HUB_INT_TFUC, 0);
 +    } else {
 +        fprintf(stderr, "bcm2711_v3d: TFU job stopped by the MMU at %x\n", s->vio_addr);
 +    }
@@ -314,11 +354,19 @@
 +    case 0x0004: return 0x81001422;             /* IDENT1: revision 2 (other fields made up) */
 +    case 0x0008: return 0x40078121;             /* IDENT2 (made up) */
 +    case 0x0024: return s->slcactl;
-+    case 0x0030: return s->l2tcactl & ~1u;
++    case 0x0030: return s->l2tcactl & ~0x101u;   /* a flush and a clean are over at once */
 +    case 0x0034: return s->l2tflsta;
 +    case 0x0038: return s->l2tflend;
 +    case 0x0050: return s->core_sts;
 +    case 0x005c: return s->core_msk;
++    case 0x0110: case 0x0114: return s->ctca[(offset - 0x110) / 4];     /* CT0CA, CT1CA */
++    case 0x0118: case 0x011c: return 0;         /* CT0RA, CT1RA */
++    case 0x015c: return s->ct0qts;
++    case 0x0160: case 0x0164: return s->ctqba[(offset - 0x160) / 4];
++    case 0x0170: return s->ct0qma;
++    case 0x0174: return s->ct0qms;
++    case 0x0308: return s->bpoa;
++    case 0x030c: return s->bpos;
 +    case 0x0f20: return 0;                      /* ERR_STAT */
 +    default:
 +        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: core read 0x%" HWADDR_PRIx "\n", offset);
@@ -341,9 +389,45 @@
 +    case 0x0058: s->core_sts &= ~value; break;
 +    case 0x0060: s->core_msk |= value; break;
 +    case 0x0064: s->core_msk &= ~value; break;
-+    case 0x0108: case 0x010c: case 0x0138: case 0x013c: /* CT0EA, CT1EA, CT0QEA, CT1QEA */
-+        fprintf(stderr, "bcm2711_v3d: control list started (core 0x%" HWADDR_PRIx " = %" PRIx64 "): not modelled\n",
-+                offset, value);
++    case 0x015c: s->ct0qts = value; break;
++    case 0x0160: case 0x0164: s->ctqba[(offset - 0x160) / 4] = value; break;
++    case 0x0168:                                /* CT0QEA: the binner's list, from CT0QBA to here */
++        s->bin_jobs++;
++        s->ctca[0] = value;
++        if (v3d_env("RPX_V3D_OOM_EVERY") && s->bin_jobs % v3d_env("RPX_V3D_OOM_EVERY") == 0) {
++            s->bin_wants_memory = true;
++            v3d_later(s, 0, 1u << 2);           /* OUTOMEM */
++        } else {
++            v3d_later(s, 0, 1u << 1);           /* FLDONE */
++        }
++        break;
++    case 0x016c:                                /* CT1QEA: the renderer's */
++        s->render_jobs++;
++        if (s->render_jobs == v3d_env("RPX_V3D_HANG_AT")) {
++            fprintf(stderr, "bcm2711_v3d: render job %" PRIu64 " never ends (RPX_V3D_HANG_AT)\n", s->render_jobs);
++            break;
++        }
++        s->ctca[1] = value;
++        v3d_later(s, 0, 1u << 0);               /* FRDONE */
++        break;
++    case 0x0170: s->ct0qma = value; break;
++    case 0x0174: s->ct0qms = value; break;
++    case 0x0308: s->bpoa = value; break;
++    case 0x030c:
++        s->bpos = value;
++        if (value != 0 && s->bin_wants_memory) {
++            hwaddr pa;
++            s->bin_wants_memory = false;
++            if (!v3d_translate(s, s->bpoa, true, &pa) || !v3d_translate(s, s->bpoa + value - 4, true, &pa)) {
++                fprintf(stderr, "bcm2711_v3d: the binner's extra memory (%x, %x bytes) is not mapped\n", s->bpoa, (unsigned)value);
++            } else {
++                v3d_later(s, 0, 1u << 1);
++            }
++        }
++        break;
++    case 0x0108: case 0x010c:                   /* CT0EA, CT1EA */
++        fprintf(stderr, "bcm2711_v3d: control list started without the queue registers (core 0x%" HWADDR_PRIx
++                " = %" PRIx64 "): not modelled\n", offset, value);
 +        break;
 +    default:
 +        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: core write 0x%" HWADDR_PRIx " = %" PRIx64 "\n", offset, value);
@@ -353,6 +437,19 @@
 +}
 +
 +/* The bridge between the V3D and the system bus: a stop request is acknowledged at once. */
++static void v3d_forget(BCM2711V3DState *s)
++{
++    s->hub_sts = s->core_sts = 0;
++    s->hub_msk = s->core_msk = ~0u;
++    s->mmu_ctl = s->mmu_pt = s->mmu_illegal = s->mmuc = s->vio_addr = s->vio_id = 0;
++    s->tfu_cs = s->tfu_icfg = 0;
++    s->l2tflsta = s->l2tflend = s->l2tcactl = s->slcactl = 0;
++    s->bin_wants_memory = false;
++    s->later_hub = s->later_core = 0;
++    timer_del(s->later);
++    v3d_irq(s);
++}
++
 +static uint64_t v3d_asb_read(void *opaque, hwaddr offset, unsigned size)
 +{
 +    BCM2711V3DState *s = opaque;
@@ -374,6 +471,11 @@
 +        return;
 +    }
 +    uint32_t v = (value & 1) ? 3 : 0;
++    if (v != 0 && !(s->asb_m & 1) && !(s->asb_s & 1)) {
++        /* On its way off: what the V3D holds is gone with its power (the driver must set it up again). */
++        s->resets++;
++        v3d_forget(s);
++    }
 +    if (offset == 0x08) {
 +        s->asb_s = v;
 +    } else if (offset == 0x0c) {
@@ -399,10 +501,7 @@
 +    BCM2711V3DState *s = BCM2711_V3D(dev);
 +
 +    s->asb_m = s->asb_s = 3;                    /* stopped, as the firmware leaves it */
-+    s->hub_sts = s->core_sts = 0;
-+    s->hub_msk = s->core_msk = ~0u;
-+    s->mmu_ctl = s->mmu_pt = s->mmu_illegal = s->mmuc = s->vio_addr = s->vio_id = 0;
-+    s->tfu_cs = s->tfu_icfg = 0;
++    v3d_forget(s);
 +}
 +
 +static void v3d_init(Object *obj)
@@ -417,6 +516,7 @@
 +    sysbus_init_mmio(sbd, &s->core);
 +    sysbus_init_mmio(sbd, &s->asb);
 +    sysbus_init_irq(sbd, &s->irq);
++    s->later = timer_new_ns(QEMU_CLOCK_VIRTUAL, v3d_later_cb, s);
 +}
 +
 +static void v3d_class_init(ObjectClass *klass, const void *data)
