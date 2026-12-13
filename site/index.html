@@ -1,0 +1,191 @@
+<!-- Home page body. site/build.py wraps it in the shared header and footer. -->
+<section class="hero">
+  <div class="hero-inner">
+    <p class="eyebrow hero-eyebrow reveal">Research port · XNU on BCM2711</p>
+    <h1 class="hero-title reveal">tvOS.<br><span class="gradient-text">On a Raspberry&nbsp;Pi&nbsp;4.</span></h1>
+    <p class="hero-sub reveal">Apple's XNU kernel and the tvOS 26.4 user space, booting all the way to the Home
+      screen on a real Pi&nbsp;4 and in QEMU.</p>
+    <p class="hero-ctas reveal">
+      <a class="btn" href="getting-started.html">Get started</a>
+      <a class="link-chevron" href="bring-up.html">Read the bring-up notebook</a>
+    </p>
+  </div>
+  <div class="tv reveal">
+    <div class="tv-screen">
+      <img src="img/tvos-home-apps.png" alt="The tvOS Home screen with its eleven apps, running on QEMU raspi4b"
+        width="1280" height="720">
+    </div>
+    <div class="tv-glow" aria-hidden="true"></div>
+  </div>
+</section>
+
+<section class="stats">
+  <div class="stats-inner">
+    <div class="stat reveal"><span class="stat-num">60<small>fps</small></span><span class="stat-label">Focus
+        animation under QEMU with HVF on Apple&nbsp;silicon</span></div>
+    <div class="stat reveal"><span class="stat-num">94<small>s</small></span><span class="stat-label">From QEMU
+        start to the Home screen app</span></div>
+    <div class="stat reveal"><span class="stat-num">11</span><span class="stat-label">Home screen apps from the
+        23L243 IPSW, registered and launchable</span></div>
+    <div class="stat reveal"><span class="stat-num">4</span><span class="stat-label">Cortex-A72 cores running
+        XNU on real hardware</span></div>
+  </div>
+</section>
+
+<section class="section section-light">
+  <div class="section-head reveal">
+    <p class="eyebrow">The stack</p>
+    <h2>Every layer, brought&nbsp;up.</h2>
+    <p class="section-sub">From the firmware's first instruction to PineBoard's Top Shelf, each piece was made to
+      run on hardware Apple never shipped tvOS for. The notebook records every blocker and its fix.</p>
+  </div>
+
+  <div class="bento">
+    <article class="tile tile-wide tile-dark reveal">
+      <div class="tile-text">
+        <p class="tile-kicker">Kernel</p>
+        <h3>XNU 12377, built for BCM2711.</h3>
+        <p><code>DEVELOPMENT ARM64 BCM2711</code>, built with Xcode 27.2. Four CPUs, GIC, PL011, IOKit, BSD,
+          networking and a framebuffer console, booted by an Embedded Swift loader.</p>
+      </div>
+      <img src="img/first-framebuffer.png" alt="XNU's first framebuffer output" loading="lazy">
+    </article>
+
+    <article class="tile reveal">
+      <p class="tile-kicker">User space</p>
+      <h3>Apple's own launchd.</h3>
+      <p>Apple's <code>/sbin/launchd</code>, dyld and the 2.4&nbsp;GB shared cache run on our kernel. Every boot task
+        completes: mount, data protection, FIPS POST, keybag.</p>
+      <a class="link-chevron" href="bring-up.html#2-apples-launchd-and-dylds-shared-cache">Shared cache</a>
+    </article>
+
+    <article class="tile reveal">
+      <p class="tile-kicker">Graphics</p>
+      <h3>A window server without a GPU.</h3>
+      <p>backboardd draws through CoreAnimation's software renderer straight into the Pi's framebuffer, with
+        vsync refreshes faked to tvOS's liking.</p>
+      <a class="link-chevron" href="bring-up.html#10-the-window-server-drawing-without-a-gpu">Window server</a>
+    </article>
+
+    <article class="tile tile-image reveal">
+      <img src="img/tvos-settings.png" alt="tvOS Settings navigated with a keyboard" loading="lazy">
+      <div class="tile-text">
+        <p class="tile-kicker">Input</p>
+        <h3>Your keyboard is the&nbsp;remote.</h3>
+        <p>Keys on the serial port, or a USB keyboard on a real Pi, become HID events in backboardd. Arrows move
+          focus, Return selects, Escape is Menu.</p>
+      </div>
+    </article>
+
+    <article class="tile reveal">
+      <p class="tile-kicker">Networking</p>
+      <h3>DNS, NTP and HTTPS to Apple.</h3>
+      <p>A virtio-net card, <code>en0</code> in the kernel, and configd told about it.</p>
+      <a class="link-chevron" href="bring-up.html#19-networking">Networking</a>
+    </article>
+
+    <article class="tile reveal">
+      <p class="tile-kicker">Performance</p>
+      <h3>From four busy cores to 45%.</h3>
+      <p>Idle daemons with nothing to do were found and quieted. HVF runs the guest on the Mac's own cores.</p>
+      <a class="link-chevron" href="bring-up.html#17-performance-where-the-processors-went">Where the CPUs went</a>
+    </article>
+
+    <article class="tile tile-wide tile-pi reveal">
+      <div class="tile-text">
+        <p class="tile-kicker">Real hardware</p>
+        <h3>The Home screen, from a USB&nbsp;stick.</h3>
+        <p>A 4&nbsp;GB Pi&nbsp;4B boots tvOS from a single USB&nbsp;3 stick holding the firmware, the loader and the
+          system. Along the way: caches, EL2 secondaries, and a Cortex-A72 without the Cryptography Extension.</p>
+        <a class="link-chevron" href="bring-up.html#22-a-real-raspberry-pi-4">A real Raspberry Pi 4</a>
+      </div>
+      <div class="chip" aria-hidden="true">
+        <div class="chip-die"><span>BCM2711</span><small>4× Cortex-A72</small></div>
+      </div>
+    </article>
+
+    <article class="tile reveal">
+      <p class="tile-kicker">Console</p>
+      <h3><code class="prompt">darwin#</code></h3>
+      <p>The source-built Darwin runtime and zsh reach a prompt from a RAM disk or the SD card. The first thing a new
+        board boots.</p>
+      <a class="link-chevron" href="getting-started.html#build-and-run">Build and run</a>
+    </article>
+
+    <article class="tile tile-wide tile-dark reveal">
+      <img src="img/tvos-hello-app.png" alt="HelloTV, a UIKit app built with the tvOS SDK" loading="lazy">
+      <div class="tile-text">
+        <p class="tile-kicker">Apps</p>
+        <h3>An app of our own.</h3>
+        <p>HelloTV, a UIKit app built with the Xcode tvOS SDK and ad-hoc signed, opens from the Home screen.</p>
+      </div>
+    </article>
+  </div>
+</section>
+
+<section class="section section-dark">
+  <div class="section-head reveal">
+    <p class="eyebrow">Gallery</p>
+    <h2>See it run.</h2>
+  </div>
+  <div class="gallery" tabindex="0" aria-label="Screenshots">
+    <figure class="reveal"><img src="img/tvos-home-topshelf.png" alt="" loading="lazy"><figcaption>Home screen with the Top Shelf</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-home-apps.png" alt="" loading="lazy"><figcaption>All 11 apps of the 23L243 IPSW</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-input-focus-settings.png" alt="" loading="lazy"><figcaption>Focus moving under keyboard input</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-hello-home.png" alt="" loading="lazy"><figcaption>HelloTV on the Home screen</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-preboard-recovery.png" alt="" loading="lazy"><figcaption>PreBoard's Recovery Mode, an early milestone</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-bootlogo.png" alt="" loading="lazy"><figcaption>The boot logo</figcaption></figure>
+  </div>
+  <div class="gallery-controls">
+    <button class="gallery-btn" data-dir="-1" aria-label="Previous">‹</button>
+    <button class="gallery-btn" data-dir="1" aria-label="Next">›</button>
+  </div>
+</section>
+
+<section class="section section-light">
+  <div class="section-head reveal">
+    <p class="eyebrow">Boot path</p>
+    <h2>Power on to Home&nbsp;screen.</h2>
+    <p class="section-sub">Milestones on a real Pi&nbsp;4B, counted from the loader's <code>Entering XNU at EL1</code>.</p>
+  </div>
+  <ol class="timeline">
+    <li class="reveal"><span class="t-time">0 s</span><span class="t-what">Embedded Swift loader enters XNU</span></li>
+    <li class="reveal"><span class="t-time">12 s</span><span class="t-what">USB stick and its HFSX partition</span></li>
+    <li class="reveal"><span class="t-time">14 s</span><span class="t-what">Apple's launchd starts</span></li>
+    <li class="reveal"><span class="t-time">17 s</span><span class="t-what">corecrypto's FIPS self-tests pass</span></li>
+    <li class="reveal"><span class="t-time">24 s</span><span class="t-what">PineBoard starts</span></li>
+    <li class="reveal"><span class="t-time">219 s</span><span class="t-what">1920×1080 surfaces, after the first boot's app scan</span></li>
+    <li class="reveal"><span class="t-time">231 s</span><span class="t-what">HeadBoard and the Home screen</span></li>
+  </ol>
+</section>
+
+<section class="section section-gray">
+  <div class="section-head reveal">
+    <p class="eyebrow">Source</p>
+    <h2>Three repositories.</h2>
+  </div>
+  <div class="repos">
+    <a class="repo reveal" href="https://github.com/arkits/rpi-xnu-tvos" target="_blank" rel="noopener">
+      <span class="repo-branch">main</span><h3>rpi-xnu-tvos</h3>
+      <p>Scripts, tools, libtvpi, HelloTV and the docs. Start here.</p><span class="link-chevron">GitHub</span></a>
+    <a class="repo reveal" href="https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos" target="_blank" rel="noopener">
+      <span class="repo-branch">rpi4-tvos</span><h3>xnu-on-pi</h3>
+      <p>The build superproject and the Embedded Swift loader.</p><span class="link-chevron">GitHub</span></a>
+    <a class="repo reveal" href="https://github.com/arkits/xnu/tree/rpi4-tvos" target="_blank" rel="noopener">
+      <span class="repo-branch">rpi4-tvos</span><h3>xnu</h3>
+      <p>The kernel, with the BCM2711, tvOS and QEMU work.</p><span class="link-chevron">GitHub</span></a>
+  </div>
+</section>
+
+<section class="cta">
+  <div class="cta-inner reveal">
+    <h2>Build it yourself.</h2>
+    <p>You need a Mac with Xcode, QEMU, and your own copy of the tvOS IPSW and KDK.</p>
+    <pre class="cta-code"><code><span class="c"># clone with full history and submodules</span>
+git clone --recurse-submodules https://github.com/arkits/rpi-xnu-tvos.git rpi-xnu
+scripts/build-all.sh
+scripts/make-tvos-sd.sh
+HVF=1 scripts/boot-tvos.sh</code></pre>
+    <p class="hero-ctas"><a class="btn" href="getting-started.html">Read the full guide</a></p>
+  </div>
+</section>
