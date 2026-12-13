@@ -349,6 +349,9 @@ static struct group_texture *group_of(struct eagl *e, GLuint texture);
 static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
+/* tvpi: the microseconds spent in each entry, and its calls, since the last summary (the costliest are said there) */
+static uint64_t slot_us[SLOTS];
+static uint32_t slot_calls_since[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
 /*
@@ -437,6 +440,8 @@ eagl_leave(struct eagl *e, unsigned offset)
 		uint64_t now = now_us(), took = now - call_began_us;
 
 		e->gl_us += took;
+		slot_us[offset / 8] += took;
+		slot_calls_since[offset / 8]++;
 		if (took > e->gl_most_us) {
 			e->gl_most_us = took;
 			e->gl_most_offset = offset;
@@ -540,10 +545,31 @@ summary(struct eagl *e)
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
 	}
-	for (unsigned offset = 8; offset < SLOTS * 8; offset += 8) {
-		if (slot_calls[offset / 8]) {
-			say("hakios-gl:   %-28s %u\n", eagl_slot_name(offset), slot_calls[offset / 8]);
+	/* tvpi: where the time inside GL went since the last summary, the twelve costliest entries */
+	{
+		uint64_t all = 0;
+
+		for (unsigned i = 0; i < SLOTS; i++) {
+			all += slot_us[i];
 		}
+		say("hakios-gl:   time inside GL since the last summary: %llu us; the costliest calls:\n", all);
+		for (int shown = 0; shown < 12; shown++) {
+			unsigned top = 0;
+
+			for (unsigned i = 1; i < SLOTS; i++) {
+				if (slot_us[i] > slot_us[top]) {
+					top = i;
+				}
+			}
+			if (slot_us[top] == 0) {
+				break;
+			}
+			say("hakios-gl:   %-28s %6u calls, %8llu us (%llu each)\n", eagl_slot_name(top * 8), slot_calls_since[top],
+			    slot_us[top], slot_us[top] / (slot_calls_since[top] ? slot_calls_since[top] : 1));
+			slot_us[top] = 0;
+		}
+		memset(slot_us, 0, sizeof(slot_us));
+		memset(slot_calls_since, 0, sizeof(slot_calls_since));
 	}
 }
 
@@ -1165,7 +1191,7 @@ frame_end(struct eagl *e, bool finished)
 		    e->gl_most_us != 0 ? eagl_slot_name(e->gl_most_offset) : "-", e->gl_most_us);
 	}
 	e->gl_us = e->gl_most_us = 0;
-	if (e->frames == 30 || e->frames % 200 == 0) {
+	if (e->frames == 30 || e->frames % 100 == 0) {
 		summary(e);
 	}
 	census_report();

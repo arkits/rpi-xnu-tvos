@@ -960,7 +960,11 @@ of the user client's call, and its structure the call's.
 - **Buffers.** Pages from anywhere, wired, with a V3D address (a multiple of 128 KiB) for as long as they exist. A
   program maps one as the client memory whose type is the buffer's handle. The CPU doesn't cache them
   (write-combined, as Linux has them), because the V3D doesn't see the CPU's caches. A new buffer's zeroes are
-  pushed out of the cache first.
+  pushed out of the cache first. A freed buffer that no program still maps goes into a pool, with its memory, its
+  kernel mapping and its V3D address kept, and the next buffer asked for of the same size is that one, zeroed
+  again. Mesa frees a buffer it has not used for a second and asks for one again a moment later, and a new one
+  cost about 3 ms (pages found, wired and zeroed, mapped, the V3D's page table written), up to 100 ms. The pool
+  holds at most 64 MB, and nothing in it longer than 5 seconds.
 - **Jobs.** One queue for all programs, run in order by one thread: control lists (the binner if there is a list
   for it, then the renderer) or a TFU job. A binner that runs out of memory gets 256 KiB more, kept until the
   renderer has read it. A job that makes no progress for half a second is given up and the V3D is reset: off, on,
@@ -1026,6 +1030,7 @@ doesn't set them up again after a reset fails.
 | `RPX_HVS_REWRITE_S=150 scripts/test-usb-keyboard.sh` | the firmware writes its list elsewhere during the boot | `THE DISPLAY LIST CHANGED` at the next flip, then the firmware's pages and copies; PASS, the pictures right |
 | `WSGL=software WSGL_SWITCH=1 scripts/test-wsgl.sh`, HVS model | scanout of frames drawn by OpenGL ES (software), then `G` | PASS; Home again after `G` |
 | `WSGL=force scripts/test-wsgl.sh`, HVS model | scanout of the V3D's buffers | PASS; every frame a V3D buffer shown as it is, no job failed |
+| `WSGL=force scripts/test-wsgl.sh`, buffer pool | buffers taken from the pool | PASS; in the busiest 10 s Mesa's `CREATE_BO` took 79 ms in all instead of 653, then 10 ms; a buffer from the pool about 80 us, a new one 2.8 ms |
 | `SNAPSHOT=off scripts/test-gl.sh`, twice on one image | Mesa's shader cache from boot to boot | the first boot writes 101 files (1.3 MB); the second finds every shader, its first frame 186 ms instead of 262 |
 
 QEMU's framebuffer is at most 2560 lines high, so the loader gets two pages of 1080 lines there and not the three

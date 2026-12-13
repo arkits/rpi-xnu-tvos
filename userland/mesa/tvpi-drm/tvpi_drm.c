@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -19,6 +20,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 
 #include "xf86drm.h"
 
@@ -198,11 +200,109 @@ open_by_name(struct drm_gem_open *request)
 	return error;
 }
 
+/*
+ * What Mesa's requests of the kernel cost (a line on stderr, which is the serial console, every 10 s that had any;
+ * TVPI_DRM_STATS=0: none): for each kind, how many, the microseconds they took in all and the longest. Slot 256 is
+ * the mapping of buffers into the process (tvpi_drm_map).
+ */
+static struct {
+	uint32_t calls;
+	uint64_t ticks, most;
+} stats[257];
+static uint64_t stats_since;
+static int stats_on = -1;
+static mach_timebase_info_data_t stats_base;
+
+static const char *
+stats_name(unsigned nr, char *buf)
+{
+	switch (nr) {
+	case 0x40: return "SUBMIT_CL";
+	case 0x41: return "WAIT_BO";
+	case 0x42: return "CREATE_BO";
+	case 0x43: return "MMAP_BO";
+	case 0x44: return "GET_PARAM";
+	case 0x45: return "GET_BO_OFFSET";
+	case 0x46: return "SUBMIT_TFU";
+	case 0x09: return "GEM_CLOSE";
+	case 0x0b: return "GEM_OPEN";
+	case 0xbf: return "SYNCOBJ_CREATE";
+	case 0xc0: return "SYNCOBJ_DESTROY";
+	case 0xc3: return "SYNCOBJ_WAIT";
+	case 0xc4: return "SYNCOBJ_RESET";
+	case 0xe0: return "SYNC_GET";
+	case 0xe1: return "SYNC_SET";
+	case 0xe2: return "SURFACE_OPEN";
+	case 256: return "map";
+	default: snprintf(buf, 8, "%#x", nr); return buf;
+	}
+}
+
+static uint64_t
+stats_us(uint64_t ticks)
+{
+	return ticks * stats_base.numer / stats_base.denom / 1000;
+}
+
+static void
+stats_add(unsigned nr, uint64_t began)
+{
+	const uint64_t now = mach_absolute_time(), took = now - began;
+
+	stats[nr].calls++;
+	stats[nr].ticks += took;
+	stats[nr].most = took > stats[nr].most ? took : stats[nr].most;
+	if (stats_since == 0) {
+		stats_since = now;
+	} else if (stats_us(now - stats_since) >= 10000000) {
+		char line[900], name[8];
+		int n = snprintf(line, sizeof(line), "tvpi-drm: %llu s:", (unsigned long long)(stats_us(now - stats_since) / 1000000));
+
+		/* (the six that took longest in all) */
+		for (int shown = 0; shown < 6; shown++) {
+			int top = -1;
+
+			for (int i = 0; i < 257; i++) {
+				if (stats[i].calls != 0 && (top < 0 || stats[i].ticks > stats[top].ticks)) {
+					top = i;
+				}
+			}
+			if (top < 0) {
+				break;
+			}
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u in %llu us (%llu each, %llu at most);",
+			    stats_name((unsigned)top, name), stats[top].calls, (unsigned long long)stats_us(stats[top].ticks),
+			    (unsigned long long)(stats_us(stats[top].ticks) / stats[top].calls), (unsigned long long)stats_us(stats[top].most));
+			stats[top].calls = 0;
+		}
+		line[n < (int)sizeof(line) - 1 ? n : (int)sizeof(line) - 2] = '\n';
+		write(2, line, (size_t)(n < (int)sizeof(line) - 1 ? n + 1 : (int)sizeof(line) - 1));
+		memset(stats, 0, sizeof(stats));
+		stats_since = now;
+	}
+}
+
+static bool
+stats_wanted(void)
+{
+	if (stats_on < 0) {
+		const char *v = getenv("TVPI_DRM_STATS");
+
+		mach_timebase_info(&stats_base);
+		stats_on = v == NULL || strcmp(v, "0") != 0;
+	}
+	return stats_on;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
+	const uint64_t began = stats_wanted() ? mach_absolute_time() : 0;
 	int error = request == DRM_IOCTL_GEM_OPEN ? open_by_name(arg) : call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
 
+	if (began != 0) {
+		stats_add((unsigned)(request & 0xff), began);
+	}
 	(void)fd;
 	if (error != 0) {
 		errno = error;
@@ -216,10 +316,14 @@ tvpi_drm_map(int fd, uint32_t handle, size_t size)
 {
 	mach_vm_address_t address = 0;
 	mach_vm_size_t mapped = 0;
+	const uint64_t began = stats_wanted() ? mach_absolute_time() : 0;
 
 	(void)fd;
 	if (IOConnectMapMemory64(connection, handle, mach_task_self(), &address, &mapped, kIOMapAnywhere) != 0 || mapped < size) {
 		return NULL;
+	}
+	if (began != 0) {
+		stats_add(256, began);
 	}
 	return (void *)(uintptr_t)address;
 }
