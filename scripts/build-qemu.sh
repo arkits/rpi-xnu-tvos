@@ -3,6 +3,7 @@
 # SDMA and ADMA2, so the kernel's driver (bsd/dev/arm/bcm_sdhci.c) moves a request with one command instead of
 # one register access per 4 bytes -- the difference between minutes and seconds of disk reading under HVF.
 # patches/qemu-hvf-dirty.patch: a guest write to the last page of RAM (the framebuffer's) crashed QEMU under HVF.
+# patches/qemu-a72-nocrypto.patch: the Pi 4's A72 has no AES/SHA/PMULL instructions; QEMU's had them.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
 set -eu
 source "$(dirname "$0")/env.sh"
@@ -14,6 +15,12 @@ if [ ! -d "$D/qemu-$V" ]; then
 fi
 if ! grep -q rpi-xnu "$D/qemu-$V/hw/arm/raspi4b.c"; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-raspi.patch"
+fi
+if ! grep -q RPX_XHCI "$D/qemu-$V/hw/arm/raspi4b.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-xhci.patch"
+fi
+if ! grep -q rpi-xnu "$D/qemu-$V/target/arm/tcg/cpu64.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-a72-nocrypto.patch"
 fi
 if ! grep -q rpi-xnu "$D/qemu-$V/target/arm/hvf/hvf.c"; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-hvf-dirty.patch"

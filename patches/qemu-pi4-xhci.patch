@@ -1,0 +1,14 @@
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -105,6 +105,11 @@
+                             board_soc_type(mc->board_rev));
+ 
+     raspi_base_machine_init(machine, &soc->parent_obj);
++    if (getenv("RPX_XHCI")) {
++        DeviceState *usb = qdev_new("sysbus-xhci");
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(usb), &error_fatal);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(usb), 0, 0x600000000ULL, 10);
++    }
+ 
+     /*
+      * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
