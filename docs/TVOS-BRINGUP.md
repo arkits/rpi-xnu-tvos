@@ -1104,6 +1104,13 @@ answers "unsupported", and an older kernel answers success having done nothing, 
 `TVPI_DRM_MESSAGES=1` forces messages. The `tvpi-drm:` stats line says `(by trap)` when the trap is in use. In
 QEMU (`WSGL=force`), SUBMIT_CL went from 90-110 us to 43-84 us. GEM_CLOSE, SYNCOBJ_* and MMAP_BO now take 13-36 us.
 
+**Buffers from the pool, back to the same task.** A buffer taken from the pool was zeroed through its write-combined
+kernel mapping: 0.6-3.5 ms each in QEMU and about 0.7 ms on the Pi, no faster than a new buffer. Mesa's own buffer
+cache (`v3d_bo_from_cache`) hands back used buffers of any name, so Mesa never counts on a new buffer being zeroes.
+A buffer now remembers the task it was last given to (`get_task_uniqueid`), and is zeroed only when another task gets
+it. `v3d_zeroreuse=1` zeroes every time, as before. The report says how many were zeroed. In QEMU, 147 buffers taken
+from the pool took 786 us in all, about 5 us each.
+
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the
