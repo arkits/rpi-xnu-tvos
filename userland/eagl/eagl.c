@@ -718,6 +718,9 @@ surface_shared(struct eagl *e, struct image *image)
  * a frame, when the texture is about to be drawn with, the memory is added up, and copied again
  * if the sum has changed.
  */
+/* tvpi: what surface_changed() cost since the last report, and what it found (see frame_end()) */
+static uint64_t sums, sum_bytes, sum_us, sums_changed;
+
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -731,6 +734,9 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
+	const uint64_t sum_began = now_us();
+	sums++;
+	sum_bytes += size;
 	{
 		/*
 		 * tvpi: four sums side by side, a rotation and an exclusive or for each word, so that the processor adds
@@ -758,10 +764,12 @@ surface_changed(struct eagl *e, struct image *image)
 			sum ^= sum >> 29;
 		}
 	}
+	sum_us += now_us() - sum_began;
 	if (sum == image->sum) {
 		return false;
 	}
 	image->sum = sum;
+	sums_changed++;
 	return true;
 }
 
@@ -1223,6 +1231,11 @@ frame_end(struct eagl *e, bool finished)
 		    e->gl_most_us != 0 ? eagl_slot_name(e->gl_most_offset) : "-", e->gl_most_us);
 	}
 	e->gl_us = e->gl_most_us = 0;
+	if (e->frames % 600 == 0 && sums != 0) {
+		say("hakios-gl: frames %u-%u: %llu surfaces added up to see whether they had changed, %llu MB in %llu us; "
+		    "%llu had\n", e->frames - 599, e->frames, sums, sum_bytes >> 20, sum_us, sums_changed);
+		sums = sum_bytes = sum_us = sums_changed = 0;
+	}
 	if (e->frames == 30 || e->frames % 100 == 0) {
 		summary(e);
 	}
