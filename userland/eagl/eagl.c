@@ -154,6 +154,7 @@ static int latency_lines;               /* boot-arg touch_lat=1: when every fram
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
 static uint64_t call_began_us;          /* (when the call in progress began) */
 static uint64_t now_us(void);
+extern unsigned tvpi_gl_copies, tvpi_gl_copies_refused, tvpi_gl_copies_before_end;     /* (tvpi_gl_copy_surface()) */
 static void eagl_trace(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void eagl_trace_floats(const float *values, int count);
 static void eagl_enter(struct eagl *e, unsigned offset);
@@ -1234,6 +1235,9 @@ frame_end(struct eagl *e, bool finished)
 	if (e->frames % 600 == 0 && sums != 0) {
 		say("hakios-gl: frames %u-%u: %llu surfaces added up to see whether they had changed, %llu MB in %llu us; "
 		    "%llu had\n", e->frames - 599, e->frames, sums, sum_bytes >> 20, sum_us, sums_changed);
+		say("hakios-gl: frames %u-%u: %u frames into the display by the GPU (%u of them before the frame's end), %u refused\n",
+		    e->frames - 599, e->frames, tvpi_gl_copies, tvpi_gl_copies_before_end, tvpi_gl_copies_refused);
+		tvpi_gl_copies = tvpi_gl_copies_before_end = tvpi_gl_copies_refused = 0;
 		sums = sum_bytes = sum_us = sums_changed = 0;
 	}
 	if (e->frames == 30 || e->frames % 100 == 0) {
@@ -4376,7 +4380,7 @@ static struct display_texture {
 	GLuint texture;
 } display_textures[DISPLAY_TEXTURES];
 static unsigned display_next;
-unsigned tvpi_gl_copies, tvpi_gl_copies_refused;
+unsigned tvpi_gl_copies, tvpi_gl_copies_refused, tvpi_gl_copies_before_end;
 
 __attribute__((visibility("default"))) bool
 tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
@@ -4433,6 +4437,7 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 		d->e = e;
 		d->surface = (IOSurfaceRef)CFRetain(to);
 	}
+	tvpi_gl_copies_before_end += image->drawn;     /* (frame_end() has not copied the frame into `from` yet) */
 	clear_now(e);
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);

@@ -1130,6 +1130,12 @@ In QEMU (`WSGL=force`, 60 moves, `glprof=1`), a copy takes 0.6-0.8 ms of the win
 ms. The GL thread is idle in `mach_msg` 53% of the time, where it was never idle before. QEMU's V3D draws nothing,
 so only the Pi can show the frame is right.
 
+**Not done yet: the second GPU copy.** eagl still copies each frame from its texture into CoreAnimation's own
+surface at the frame's end (`target_to_surface`, the "mirror"), and the display copy above comes after that every
+time (`hakios-gl: frames A-B: N frames into the display by the GPU (0 of them before the frame's end)`). If nothing
+reads that surface's memory, this copy is 8 MB of the V3D's memory bandwidth a frame for nothing. To skip it, the copy
+would have to wait until something asks for the surface. Look at the Pi's V3D time per frame before trying it.
+
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
 (`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. It was
