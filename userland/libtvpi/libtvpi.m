@@ -1294,6 +1294,102 @@ gl_test_start(void)
 	fprintf(stderr, "libtvpi: configd: %s: %s (pid %d)\n", test, error == 0 ? "started" : strerror(error), pid);
 }
 
+/*
+ * Boot-arg tvpi_top=1: every 10 s, the five processes that used the most CPU in those 10 s (100% is one core), as
+ * "top: name[pid] N%, ...". From configd, which runs as root and early. (libproc.h's, which the tvOS SDK leaves out.)
+ */
+extern int proc_listallpids(void *buffer, int buffersize);
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+struct tvpi_taskinfo {
+	uint64_t virtual_size, resident_size, total_user, total_system, threads_user, threads_system;
+	int32_t policy, faults, pageins, cow_faults, messages_sent, messages_received, syscalls_mach, syscalls_unix, csw,
+	    threadnum, numrunning, priority;
+};
+#define TVPI_TOP_MOST 1024
+
+static void
+top_report(void)
+{
+	static int pids_before[TVPI_TOP_MOST];
+	static uint64_t cpu_before[TVPI_TOP_MOST];
+	static int count_before;
+	static uint64_t at_before;
+	int pids[TVPI_TOP_MOST], top[5] = { -1, -1, -1, -1, -1 };
+	uint64_t cpu[TVPI_TOP_MOST], delta[TVPI_TOP_MOST], now = mach_absolute_time();
+
+	int count = proc_listallpids(pids, sizeof(pids));
+	if (count <= 0) {
+		return;
+	}
+	if (count > TVPI_TOP_MOST) {
+		count = TVPI_TOP_MOST;
+	}
+	for (int i = 0; i < count; i++) {
+		struct tvpi_taskinfo info;
+		cpu[i] = proc_pidinfo(pids[i], 4 /* PROC_PIDTASKINFO */, 0, &info, sizeof(info)) == (int)sizeof(info) ?
+		    info.total_user + info.total_system : 0;
+		delta[i] = 0;
+		for (int k = 0; k < count_before; k++) {
+			if (pids_before[k] == pids[i]) {
+				delta[i] = cpu[i] > cpu_before[k] ? cpu[i] - cpu_before[k] : 0;
+				break;
+			}
+		}
+		for (int k = 0; k < 5; k++) {
+			if (delta[i] != 0 && (top[k] < 0 || delta[i] > delta[top[k]])) {
+				memmove(&top[k + 1], &top[k], sizeof(int) * (size_t)(4 - k));
+				top[k] = i;
+				break;
+			}
+		}
+	}
+	if (at_before != 0 && top[0] >= 0) {
+		char line[400];
+		int n = snprintf(line, sizeof(line), "top:");
+		uint64_t elapsed = now - at_before, all = 0;
+		for (int i = 0; i < count; i++) {
+			all += delta[i];
+		}
+		for (int k = 0; k < 5 && top[k] >= 0 && n < (int)sizeof(line); k++) {
+			char name[64] = "?";
+			proc_name(pids[top[k]], name, sizeof(name));
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d] %llu%%,", name, pids[top[k]],
+			    delta[top[k]] * 100 / elapsed);
+		}
+		if (n < (int)sizeof(line)) {
+			snprintf(line + n, sizeof(line) - (size_t)n, " all %llu%% of one core", all * 100 / elapsed);
+		}
+		static int console = -1;
+		if (console < 0) {
+			console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);  /* (configd's stderr is not it) */
+		}
+		dprintf(console >= 0 ? console : STDERR_FILENO, "%s\n", line);
+	}
+	memcpy(pids_before, pids, sizeof(int) * (size_t)count);
+	memcpy(cpu_before, cpu, sizeof(uint64_t) * (size_t)count);
+	count_before = count;
+	at_before = now;
+	/* (the kernel's task times are in mach_absolute_time's units, as elapsed is) */
+}
+
+static bool
+boot_arg_set(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	size_t len = strlen(name);
+	for (char *p = args; (p = strstr(p, name)) != NULL; p += len) {
+		if ((p == args || p[-1] == ' ') && p[len] == '=' && p[len + 1] == '1') {
+			return true;
+		}
+	}
+	return false;
+}
+
 __attribute__((constructor))
 static void
 libtvpi_configd_init(void)
@@ -1306,4 +1402,15 @@ libtvpi_configd_init(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
 		configd_publish_en0(30);
 	});
+	if (boot_arg_set("tvpi_top")) {
+		static dispatch_source_t timer;     /* (kept: under ARC a local one would be released, and never fire) */
+		timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC,
+		    NSEC_PER_SEC);
+		dispatch_source_set_event_handler(timer, ^{
+			top_report();
+		});
+		dispatch_resume(timer);
+	}
 }

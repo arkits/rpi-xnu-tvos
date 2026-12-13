@@ -616,6 +616,47 @@ On the Home screen it showed two causes of the slow UI (video IMG_3002).
   per trap. The peak fell to ~85,000 traps a second for 2.2 million instructions; on the Pi, after boot, it is
   a few thousand traps a second.
 
+**Emulated crypto once the Pi is online.** With Ethernet up, the Pi took 350,000-557,000 crypto traps a second
+from about 90 s after boot (3.7-5.5 million instructions a second), and the UI fell to 21-23 frames a second in
+places while the window server's GL thread sat idle. QEMU reproduces it with the GENET model on QEMU's user network
+(`WSGL_NET=1 scripts/test-wsgl.sh`): 200,000-330,000 traps a second for about eight minutes. Two reports say who:
+- the kernel counts traps by process and prints the top three every 10 s, `pi: crypto traps by process:
+  name[pid] N% (at <pc less the shared cache's slide>)`; `ipsw dyld a2s` names the address;
+- boot-arg `tvpi_top=1` has libtvpi (in configd) print `top: name[pid] N%, ...`, the five processes that used the
+  most CPU in the last 10 s, from `proc_pidinfo(PROC_PIDTASKINFO)`.
+
+They were nsurlsessiond (a background download: AES-GCM, corecrypto's `Decrypt_Main_Loop`),
+com.apple.StreamingUnzipService (CRC32 by PMULL in libz, SHA1) and STExtractionService (SHA1 and SHA256 of what is
+unpacked), with mobileassetd, modelcatalogd and assetsd: tvOS fetching and unpacking assets as soon as it is online.
+STExtractionService alone uses about one core for minutes. Stepping only through crypto and vector instructions, a
+trap covered 8.9 instructions: in `AccelerateCrypto_ecb_AES_encrypt` each round is AESE, AESMC, then `ldr q4` of the
+next round key, `add`, `cmp`, `b.lt`, so one AES block was ten traps.
+
+The trap handler now **interprets** from the crypto instruction on (`ce_step`/`ce_run` in
+`bcm2711_crypto_emu.h`): the integer, load/store, branch and vector instructions these loops use (the list is in the
+header), until one it does not know, usually the function's RET, or 4,096 instructions. Anything else stops it with
+nothing of that instruction done, and the thread goes on on the CPU from there; a load or store that faults stops
+it the same way, so the fault is taken natively. Memory goes through `copyin`/`copyout`. AESMC/AESIMC now use
+xtime only, and PMULL takes 4 bits at a time. `bcm2711_ce_run=1` goes back to the old stepping.
+
+Checks (`tools/cryptoemu-test/run.sh`, on a Mac, which has the instructions):
+- 126,000 random instructions of 42 forms, run in the interpreter and on the CPU (a JIT page, `stub.s`) from the
+  same registers, flags, vector registers and memory: all the same after, 12,000 of them taken branches;
+- with `CRYPTOEMU_DSC` (tvOS 26.4's libcorecrypto and libz, `ipsw dyld extract`), their own code, run whole from
+  the first instruction to the RET on the CPU and in the interpreter, 300 random calls each: ECB AES encrypt and
+  decrypt (10, 12 and 14 rounds, 1-13 blocks), SHA1 and SHA256 compress (0-8 blocks), and libz's CRC32 fold
+  (16-1024 bytes): the same outputs. Of the 4,350 instructions in corecrypto's 30 crypto functions, 54 stop the
+  interpreter: 39 RETs, 10 words of data, a BL, and `mov b1, v3[0]` in the AES key schedules.
+
+In QEMU over the network, the same boot and settle time:
+
+| | traps | instructions emulated | per trap |
+|---|---|---|---|
+| stepping (before) | 83.7 million | 742 million | 8.9 |
+| interpreter | 0.82 million | 951 million | 1,164 |
+
+No process died of a signal in either.
+
 Both caches are on (SCTLR_EL1 C and I). While the focus moves, the Pi draws 20-45 frames a second; the kernel's
 copy of each 1920x1080 frame took 10-11 ms at 600 MHz.
 

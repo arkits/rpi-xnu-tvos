@@ -31,3 +31,7 @@ printf '%s\n' 4e284820 4e285820 4e286820 4e287820 5e020020 5e021020 5e022020 5e0
   5e280820 5e281820 5e282820 0ee2e020 4ee2e020 6e221c20 4ea21c20 4ea28420 4ee28420 > "$T/want.txt"
 diff "$T/asm.txt" "$T/want.txt" && echo "opcodes: the 20 the test uses are what clang assembles"
 clang -O1 -Wall -march=armv8-a+crypto "$D/test.c" -o "$T/test" && "$T/test"
+# The A64 interpreter around them (ce_step/ce_run): random instructions of every form it takes against the CPU
+# (stub.s); with CRYPTOEMU_DSC set to a directory holding tvOS's libcorecrypto.dylib and libz.1.dylib (ipsw dyld
+# extract), also whole functions of theirs, and the instructions of their crypto functions it would stop at.
+clang -O1 -march=armv8-a+crypto "$D/interp.c" "$D/stub.s" -o "$T/interp" 2>/dev/null && "$T/interp" ${CRYPTOEMU_DSC:+"$CRYPTOEMU_DSC"} | grep -v '^  stops at'
