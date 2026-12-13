@@ -507,28 +507,105 @@ decoded and handed to the window server as the focus reaches a new app. They als
 show up. These pauses are the apps' own work on four virtual processors; finding where it waits is the next step,
 with `ustacks=HeadBoard` around one.
 
-## 22. A real Raspberry Pi 4 (untested)
+## 22. A real Raspberry Pi 4
+
+A 4 GB Pi 4B booted XNU with all four CPUs and reached `init: startup PASS` and `darwin#`
+in IMG_2996 at 35 seconds. The console loader SHA-256 was
+`3eec0c01e6605058387b3ba67ed461b0cd0af31d15c075294f5243c1540f6b7a`.
+The earlier CPU 1 timeout in IMG_2995 did not recur. The console mounts `md0`, a small RAM
+disk that contains the shell. It does not contain PineBoard.
+
+### tvOS on the Pi 4B: the Home screen from a USB stick
+
+On 2026-12-12 the same 4 GB Pi 4B booted tvOS from a 64 GB SanDisk Ultra USB 3 stick to the Home screen
+(HelloTV's "Hello, world" and the app row, photo IMG_3001), about 3.5 minutes after the kernel started, with all
+four CPUs. Keys sent over the serial cable moved the focus (`scripts/tv-key.sh`). Milestones on the serial log,
+counted from the loader's `Entering XNU at EL1`: the USB stick and its HFSX partition at 12 s, launchd at 14 s,
+corecrypto's FIPS self-tests passed at 17 s, PineBoard started at 24 s, its 1920x1080 surfaces at 219 s and
+HeadBoard's at 231 s. Most of the wait is the first boot's app scan (`lsd`) under the Apple logo.
+
+**The first attempt died of SIGILL in launchd** (IMG_2997): `initproc failed to start`, launchd ended by signal 4.
+The Pi 4's Cortex-A72 was built without the Cryptography Extension (`ID_AA64ISAR0_EL1` = 0x10000: CRC32, no
+AES/SHA1/SHA256/PMULL). Every Apple CPU has it, tvOS's userland (corecrypto) runs `AESE` without asking, and the
+kernel's `BCM2711.h` even advertised it in the commpage. QEMU's `cortex-a72` model has the extension, which is why
+every QEMU run passed. Fixes:
+- `patches/qemu-a72-nocrypto.patch` makes QEMU's A72 report the Pi 4's ID registers, so such code faults in QEMU
+  too (`RPX_A72_CRYPTO=1` restores the extension). With it, the unchanged kernel reproduced the hardware panic
+  exactly.
+- `osfmk/arm64/bcm2711_crypto_emu.h`: the undefined-instruction handler computes the 16 instructions (AESE, AESD,
+  AESMC, AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1, 64-bit PMULL/PMULL2) on the saved vector registers and
+  steps past them. `tools/cryptoemu-test/run.sh` compares it with the Mac's own instructions (20,000 random
+  inputs each) and checks the opcodes against clang's assembler.
+- `BCM2711.h` no longer defines `__ARM_V8_CRYPTO_EXTENSIONS__`, and a user process that dies of an undefined
+  instruction gets its pc and opcode logged.
+
+Emulated AES costs a trap per instruction, so crypto-heavy work (DRM, TLS) will be slow.
+
+**The serial console.** A USB-serial adapter (CP2102, 115200 8N1) on the header: adapter GND to pin 6, adapter RX
+(white on the common cable) to pin 8 (GPIO14, the Pi's TX), adapter TX (green) to pin 10 (GPIO15). Leave the red
+5 V wire off when the Pi has its own supply. `tools/serial-log.py` records it with timestamps and survives the
+adapter dropping off USB; `scripts/tv-key.sh` sends keys to it when no QEMU is running. USB keyboards are not
+supported: the USB driver drives only the one storage stick. A yellow lightning bolt at the top right of the screen
+is the firmware's under-voltage warning: use a 5.1 V, 3 A supply.
+
+### USB-only boot: the image
+
+Use the entire `build/usb-only/pi4-tvos-usb.img` on a single USB 3 stick of 32 GB or more. Imaging erases the stick.
+Leave the microSD slot empty. Connect the stick directly to a blue port with other USB devices disconnected.
+The loader uses `rd=sd0 usbroot=1`. The name `sd0` is reused for the Pi block device. The transport
+is xHCI bulk-only SCSI instead of SDHCI. Only a directly attached SuperSpeed flash drive supporting
+512-byte logical sectors and bulk-only transport is supported. There is no hotplug or UAS support.
+
+The MBR has disk signature `RPUX`, a FAT32 partition at LBA 2048 and a 16 GiB HFSX partition at LBA
+524288. The driver checks the marker, partition bounds and HFSX volume header before allowing writes.
+If it stops, capture the `usbroot:` messages on HDMI or serial. To test the console without storage,
+select `kernel=loader-console.img` in the FAT partition's config.txt.
+
+To rebuild, run `scripts/build-kernel.sh`, then `scripts/build-usb-root.sh` on macOS. The latter
+uses the two local raw images in `build/pi4-release/` as inputs and needs a fresh output filename.
+The QEMU patch adds a system-bus xHCI device at the same MMIO address with `RPX_XHCI=1`.
+Run `scripts/build-qemu.sh` and `scripts/test-usb-root.sh` to boot the image with a temporary
+write overlay. The test uses `usbroot=2` and test entropy. It exercises the USB transport, partition
+handling and filesystem, skipping the physical BCM2711 PCIe link and VL805 firmware initialization (which worked
+on the first hardware boot). To update only the loader on a written stick, run `scripts/build-usb-root.sh
+--boot-only` and copy `loader-usb.img` from `build/usb-only/boot-partition.img` to the stick's FAT partition.
+
+### Separate USB boot drive and microSD root
+
+1. Keep a copy of the working USB console. To build a fresh local boot folder after building XNU,
+   run `PI4_ROOT=tvos scripts/make-pi4-usb.sh --stage` and copy the contents of `build/pi4-boot/`
+   to the root of a FAT32 USB stick. The default without `PI4_ROOT` is the console.
+2. Use a separate microSD card in the Pi's own slot. The raw image is 17,179,869,184 bytes
+   (16 GiB), larger than a nominal 16 GB card. Use a 32 GB card or larger. Stop any QEMU
+   writer and detach the image from macOS before imaging. Write the image to the whole card,
+   which erases its previous contents. The XNU driver for `sd0` talks to EMMC2 directly.
+   This loader reads the card through the built-in slot.
+3. With `kernel=loader-tvos.img` in `config.txt`, look for `sd0:`, `BSD root: sd0`, the HFS
+   mount and launchd. Capture the serial log at 115200 8N1 for diagnostics after graphics take over.
+   Switch back to `kernel=loader-console.img` for the known RAM-disk boot path.
+
+For a CPU startup regression, check the loader CPU mask. A mask ending in `f` means all four
+cores reached the loader. A mask ending in `d` means CPU 1 missed the handoff. If any core
+is missing the loader publishes only CPU 0. Use `PI4_SINGLE_CORE=1` to force this mode.
+
+With the patched QEMU and console root built, `scripts/test-pi4-cpus.sh` checks normal startup,
+explicit CPU 0 mode and a test where CPU 1 never acknowledges. It uses a separate test loader
+with deterministic entropy. Keep those images off physical devices.
 
 `scripts/make-pi4-usb.sh /Volumes/NAME` fills a FAT32 (MBR) USB stick or SD card for a real Pi 4:
 - the Pi firmware (`start4.elf`, `fixup4.dat`, the Pi 4 device tree and `disable-bt`, pinned to firmware revision
   2768f61);
 - a `config.txt`: 64-bit, the loader at 0x80000, the device tree at 256 MiB, PL011 on GPIO 14/15, 720p on HDMI;
-- two loaders:
+- two loaders, each also available with a `-1cpu.img` suffix:
   - **`loader-console.img`** (the default): XNU with the shell root in RAM. The root is 12 MiB, not 16, because the
     loader and its payload must end below the kernel at 32 MiB and the kernel is 17 MiB.
   - **`loader-tvos.img`**: XNU with tvOS's root on an SD card in the Pi's slot. The card holds `build/sd/tvos.img`.
     It has no FAT partition, so the Pi still boots from the USB drive. The kernel reads the card through EMMC2
     (`sdhci=0xfe340000`, `sd_dma=0`).
 
-Both loaders use the real RNG200 (`TEST_ENTROPY=0`), `-v` for the kernel log on HDMI, and `vnet=0`. The SD driver no
-longer gives up when card-detect says there's no card: a real Pi 4's EMMC2 has no card-detect line (`broken-cd` in
-Linux's device tree). The console build boots to its shell in QEMU with the same boot-args and the kernel log on the
-framebuffer. Nothing has run on hardware yet. Firmware entry at EL2, the spin-table CPU start (0xd8), the GIC-400 and
-the PL011 behave as in QEMU, but these are the parts to watch:
-- the firmware's device-tree placement and memory banks;
-- EMMC2's clock;
-- the UART clock left by the firmware.
-
+All hardware builds use the real RNG200 (`TEST_ENTROPY=0`), `-v` for the kernel log on HDMI,
+and `vnet=0`. QEMU uses a different SD controller at 0xfe300000. The microSD root (EMMC2 clocking and PIO reads)
+has not run on the Pi yet; the USB-only image above is the tested path.
 
 ## 23. The Home screen apps
 

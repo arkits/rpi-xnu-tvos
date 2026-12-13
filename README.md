@@ -57,7 +57,10 @@ for the research, the findings and the phased plan.
     ![HelloTV on the Home screen](docs/tvos-hello-home.png)
     ![HelloTV running](docs/tvos-hello-app.png)
   - **Real Pi 4 boot drive**: `scripts/make-pi4-usb.sh /Volumes/NAME` writes the firmware, a console loader and a
-    tvOS-from-SD loader onto a FAT32 stick. Untested on hardware (section 22).
+    tvOS-from-SD loader onto a FAT32 stick, with CPU 0 variants for both. A 4 GB Pi 4B booted the four-core RAM-disk
+    console to `darwin#`, and **booted tvOS to the Home screen** from the USB-only image, which puts the firmware and
+    tvOS on one USB 3 stick; keys go in over a serial cable. See
+    [section 22](docs/TVOS-BRINGUP.md#22-a-real-raspberry-pi-4).
   - Setup (`SETUP=1`) stops at its black Hello screen waiting for a Bluetooth remote (section 20).
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
