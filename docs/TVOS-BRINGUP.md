@@ -488,7 +488,10 @@ With a packet capture (`-object filter-dump,...`) the guest's traffic, a minute 
 
 Left over:
 - tvOS starts checking for (and may download) a software update as soon as it's online.
-- Nothing in Settings shows en0 yet, because Settings asks the same IOKit-based interface list.
+- Settings showed nothing for en0, because it reads the same IOKit-based interface list. With GENET (the Pi, and
+  QEMU's `RPX_GENET=1`) it now shows the Ethernet connection; see section 26, "What Settings reads". The
+  virtio-net path (`tvpi_vnet`) still has no IOKit entry, so there libtvpi's keys stay and Settings still shows
+  nothing.
 
 ## 20. Setup with keys
 
@@ -1109,8 +1112,8 @@ the Pi (hardware builds already have `vnet=0`); `genet=0` turns it off.
   On link up it sets the UMAC's speed and duplex and enables TX and RX; that is the `genet: link up, ...` line.
   `ifconfig en0` shows the media (`SIOCGIFMEDIA`), and link changes are posted as `KEV_DL_LINK_ON/OFF`.
 
-**DHCP inside the kernel.** configd only manages interfaces that IOKit's `IONetworkInterface` names (section 19),
-and the console root has no DHCP client, so the driver's thread runs one.
+**DHCP inside the kernel.** The console root has no DHCP client, and under tvOS configd's starts much later, so the
+driver's thread runs one from link up. Under tvOS, it hands over to IPConfiguration (see "What Settings reads" below).
 - It builds DISCOVER and REQUEST frames itself and sends them with the driver's raw transmit. It takes the
   replies (UDP to port 68) off the receive path.
 - With an ACK it sets the address with `SIOCAIFADDR` and the default route with `RTM_ADD`, the way ifconfig and
@@ -1175,5 +1178,67 @@ reached the framer, and QEMU's virtio-net, left promiscuous, hid it. Both driver
 - **The rest.** GENET's clocks and power are left as the firmware set them, as U-Boot leaves them. A full
   1 Gb/s stream on a 1 ms poll can outrun 128 receive buffers.
 
-Left over: interrupts (SPIs 157/158) instead of the poll, checksum offload, and an ARP check that the
-leased address is not taken. Settings still does not show en0 (section 19).
+### What Settings reads
+
+Settings' Network page is `TVSettingsNetworkViewController`. Its data comes from TVServices.framework's
+`TVSEthernetInterface` (disassembled from the 23L243 shared cache):
+- `+RJ45EthernetInterface` goes through `+[TVSNetworkUtilities _networkServices]`. That is `SCPreferencesCreate`,
+  `SCNetworkSetCopyCurrent` and `SCNetworkSetCopyServices`, keeping the services that have an IPv4 protocol. These
+  are the persistent preferences (`/private/var/preferences/SystemConfiguration/preferences.plist`), not the
+  dynamic store. It takes the first enabled service whose interface is `en0` (`_supportsInterface:`: "Interface name
+  is not en0 so is not built-in ethernet") and of type Ethernet.
+- Configure IP (`shouldUseDHCP`) is the service's IPv4 `ConfigMethod` in the preferences.
+- Connected (`active`) is `State:/Network/Interface/en0/Link` `Active`.
+- IP Address, Subnet Mask and Router are `State:/Network/Service/<id>/IPv4`, merged over `Setup:`.
+- DNS is the preferences' DNS `ServerAddresses`, or else `State:/Network/Service/<id>/DNS`.
+- Ethernet Address is `SCNetworkInterfaceGetHardwareAddressString`, which is the controller's `IOMACAddress` in
+  IOKit.
+- The "physical network available" state behind the system's network status (`_updatePhysicalNetworkState`) is the
+  same: a service from the preferences, its interface's Link, and an IPv4 address in its state.
+
+So the old libtvpi keys in the dynamic store (section 19) could not help: there was no service in the preferences
+and no MAC address. Both come from SystemConfiguration's interface list, and that list is built from IOKit.
+
+**What was added:**
+- **en0 in IOKit.** `iokit/Kernel/MiniIONetworkStack.cpp` has `MiniIONetworkInterfacePublish`. It creates an
+  `IOEthernetController` under IOResources, with `IOMACAddress`, `IOVendor` and `IOModel`. Under the controller is
+  an `IOEthernetInterface`, a subclass of `IONetworkInterface`, with the properties IONetworkingFamily would set:
+  `BSD Name` en0, `IOInterfaceType` 6, `IOInterfaceUnit` 0, `IOInterfaceNamePrefix` en, `IOBuiltin`,
+  `IOPrimaryInterface`, the MTU and the header lengths. `bcm_genet.c` calls it after `ifnet_attach`. The entries
+  only describe the interface: they have no user client and carry no traffic. Because the interface already has a
+  unit, configd's interface namer has nothing to name. It records en0 in `NetworkInterfaces.plist`, and on the first
+  boot PreferencesMonitor writes an "Automatic" set with an Ethernet service for en0, using DHCP.
+- **Who runs DHCP: IPConfiguration, after a handover.** Once the service exists, IPConfiguration runs DHCP on en0.
+  The kernel's client (`tvpi_dhcp.h`) still starts first, at link up, because the console root and the early boot
+  have no other client. `genet_output` passes every frame from the stack to `dhcp_output`. The first DHCP request
+  from user space (UDP 68 to 67) hands en0 over: from then on the kernel's client sends nothing, lets replies through
+  to the stack, and doesn't restart on link up (`genet: DHCP: a client in user space (IPConfiguration) asks for a
+  lease ...`). The kernel's address stays on en0 until IPConfiguration's address is there, so there is no gap. If
+  IPConfiguration gets a different address, the kernel's is removed. The default route belongs to IPMonitor. The
+  kernel and IPConfiguration never both answer: the kernel stops sending at the handover. `genet_dhcp=0` still turns
+  the kernel's client off.
+- **libtvpi** in configd checks IOKit for an `IONetworkInterface` with `BSD Name` en0. If it is there, libtvpi writes
+  none of its `Setup:`/`State:` keys, which would only fight PreferencesMonitor over `Setup:`. Its keys stay for an
+  older kernel and for `tvpi_vnet`.
+
+**Test: `scripts/test-settings-network.sh`.** It boots the USB tvOS image (`snapshot=on`) with `vnet=0`,
+`RPX_GENET=1` and `-nic user`, then goes Home, Down, Right ×6, Return to open Settings, and Down ×9, Return to open
+Network. It checks the serial log and the packet capture and takes screenshots. The image needs the new libtvpi
+(`install-gl.sh`).
+
+| Check | Result |
+|---|---|
+| registry | `MiniIONetworkStack: en0 in the registry, under an IOEthernetController with 52:54:00:12:34:56` |
+| handover | kernel lease 10.0.2.15 at boot, then `genet: DHCP: a client in user space (IPConfiguration) asks for a lease on en0; the kernel's stops, leaving 10.0.2.15` |
+| capture | the kernel's DISCOVER/OFFER/REQUEST/ACK, then IPConfiguration's own (another xid) ending in an ACK; after it, 168 DNS answers and 290 TCP SYNs out with 290 SYN-ACKs back (95,629 frames) |
+| screen | Network: Ethernet **Connected**; IP Address 10.0.2.15, Subnet Mask 255.255.255.0, Router 10.0.2.2, DNS 10.0.2.3 (and fec0::3 from slirp's IPv6), Ethernet Address 52:54:00:12:34:56 (`docs/tvos-settings-network.png`) |
+| `scripts/test-ethernet.sh` (console root) | still PASS: no user space, no handover, the kernel's client as before |
+
+![Settings > Network over GENET in QEMU](tvos-settings-network.png)
+
+Not run on a Pi yet. On the Pi, the first boot also writes `preferences.plist` and `NetworkInterfaces.plist`
+under `/private/var/preferences/SystemConfiguration` on the stick. IPConfiguration's DHCP goes through the same
+`genet_output` and receive path that already carries the system's traffic.
+
+Left over: interrupts (SPIs 157/158) instead of the poll, checksum offload, an ARP check that the leased address
+is not taken, and an IOKit entry for `tvpi_vnet` (QEMU's virtio-net), which still uses libtvpi's keys.

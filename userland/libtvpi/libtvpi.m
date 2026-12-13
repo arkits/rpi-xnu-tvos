@@ -1110,6 +1110,13 @@ libtvpi_init(void)
  * server. So, inside configd, a service for en0 is written into the dynamic store as IPConfiguration would write
  * it -- its address, router and DNS server (the lease's, or else QEMU's, 10.0.2.2 and 10.0.2.3) -- and IPMonitor
  * does the rest.
+ *
+ * GENET's driver now also describes en0 in IOKit (an IOEthernetInterface under an IOEthernetController,
+ * iokit/Kernel/MiniIONetworkStack.cpp). Then configd knows en0 the normal way: PreferencesMonitor makes an
+ * "Ethernet" service for it in preferences.plist (which is what Settings' Network page lists), IPConfiguration
+ * runs DHCP on it (the kernel's client hands over, tvpi_dhcp.h), and IPMonitor and mDNSResponder follow. The
+ * keys below would only fight PreferencesMonitor over Setup:, so with en0 in IOKit nothing is written here.
+ * They stay for kernels without it, and for tvpi_vnet (QEMU's virtio-net), which does not publish one.
  */
 #include <ifaddrs.h>
 #include <arpa/inet.h>
@@ -1142,11 +1149,39 @@ en0_address(char addr[INET_ADDRSTRLEN], char mask[INET_ADDRSTRLEN])
 	return found;
 }
 
+/* Is en0 in IOKit, an IONetworkInterface with "BSD Name" en0? Then configd manages it by itself. */
+static bool
+en0_in_iokit(void)
+{
+	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+	CFMutableDictionaryRef (*matching)(const char *) = iokit ? dlsym(iokit, "IOServiceMatching") : NULL;
+	unsigned (*get)(unsigned, CFDictionaryRef) = iokit ? dlsym(iokit, "IOServiceGetMatchingService") : NULL;
+	int (*release)(unsigned) = iokit ? dlsym(iokit, "IOObjectRelease") : NULL;
+	CFMutableDictionaryRef m;
+	unsigned service;
+
+	if (matching == NULL || get == NULL || release == NULL || (m = matching("IONetworkInterface")) == NULL) {
+		return false;
+	}
+	/* {IOPropertyMatch: {BSD Name: en0}} */
+	CFDictionarySetValue(m, CFSTR("IOPropertyMatch"), (__bridge CFDictionaryRef)@{ @"BSD Name": @"en0" });
+	service = get(0 /* kIOMainPortDefault */, m);       /* (consumes m) */
+	if (service == 0) {
+		return false;
+	}
+	release(service);
+	return true;
+}
+
 static void
 configd_publish_en0(int tries_left)
 {
 	char addr[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
 
+	if (en0_in_iokit()) {
+		fprintf(stderr, "libtvpi: configd: en0 is in IOKit: configd's own service for it, nothing published\n");
+		return;
+	}
 	if (!en0_address(addr, mask)) {
 		if (tries_left > 0) {
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
