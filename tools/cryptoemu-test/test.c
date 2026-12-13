@@ -10,6 +10,11 @@ static ce_vec_t rnd(void) { ce_vec_t v; for (int i = 0; i < 16; i++) v.b[i] = (u
 #define U8(v) vld1q_u8((v).b)
 #define U32(v) vld1q_u32((v).w)
 static int fails;
+static void check_simd(const char *name, uint32_t instr, ce_vec_t b, ce_vec_t c, ce_vec_t want) {
+	ce_vec_t v[32]; memset(v, 0, sizeof v); v[1] = b; v[2] = c;
+	if (!bcm2711_simd_emulate(instr, v)) { printf("%s: not decoded (%08x)\n", name, instr); fails++; return; }
+	if (memcmp(&v[0], &want, 16)) { if (fails++ < 10) printf("%s: mismatch\n", name); }
+}
 static void check(const char *name, uint32_t instr, ce_vec_t a, ce_vec_t b, ce_vec_t c, ce_vec_t want) {
 	ce_vec_t v[32]; memset(v, 0, sizeof v); v[0] = a; v[1] = b; v[2] = c;
 	if (!bcm2711_crypto_emulate(instr, v)) { printf("%s: not decoded (%08x)\n", name, instr); fails++; return; }
@@ -36,10 +41,18 @@ int main(void) {
 		poly128_t p = vmull_p64(b.d[0], c.d[0]); memcpy(w.b, &p, 16); check("pmull", 0x0ee0e000 | rm << 16 | rn << 5 | rd, a, b, c, w);
 		p = vmull_high_p64(vld1q_p64((poly64_t *)b.d), vld1q_p64((poly64_t *)c.d)); memcpy(w.b, &p, 16);
 		check("pmull2", 0x4ee0e000 | rm << 16 | rn << 5 | rd, a, b, c, w);
+		vst1q_u8(w.b, veorq_u8(U8(b), U8(c)));   check_simd("eor", 0x6e201c00 | rm << 16 | rn << 5 | rd, b, c, w);
+		vst1q_u8(w.b, vorrq_u8(U8(b), U8(c)));   check_simd("orr", 0x4ea01c00 | rm << 16 | rn << 5 | rd, b, c, w);
+		vst1q_u32(w.w, vaddq_u32(U32(b), U32(c))); check_simd("add4s", 0x4ea08400 | rm << 16 | rn << 5 | rd, b, c, w);
+		vst1q_u64(w.d, vaddq_u64(vld1q_u64(b.d), vld1q_u64(c.d))); check_simd("add2d", 0x4ee08400 | rm << 16 | rn << 5 | rd, b, c, w);
 	}
+	/* the glue instructions alone are not crypto; other SIMD (ADD .8H, EOR .8B) is not taken */
+	{ ce_vec_t z[32] = {0};
+	  if (bcm2711_crypto_emulate(0x6e221c20, z) || bcm2711_simd_emulate(0x4e628420, z) || bcm2711_simd_emulate(0x2e221c20, z)) {
+		printf("glue decode too wide\n"); fails++; } }
 	/* things that must not be taken: 8-bit PMULL (base Advanced SIMD), an ordinary add */
 	ce_vec_t v[32] = {0};
 	if (bcm2711_crypto_emulate(0x0e22e020, v) || bcm2711_crypto_emulate(0x8b020020, v)) { printf("decoded a non-crypto instruction\n"); fails++; }
-	printf(fails ? "FAIL (%d)\n" : "PASS: 16 instructions x 20000 random inputs match the CPU\n", fails);
+	printf(fails ? "FAIL (%d)\n" : "PASS: 16 crypto + 4 SIMD instructions x 20000 random inputs match the CPU\n", fails);
 	return fails != 0;
 }

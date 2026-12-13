@@ -20,10 +20,14 @@ sha1su1 v0.4s, v1.4s
 sha256su0 v0.4s, v1.4s
 pmull v0.1q, v1.1d, v2.1d
 pmull2 v0.1q, v1.2d, v2.2d
+eor v0.16b, v1.16b, v2.16b
+orr v0.16b, v1.16b, v2.16b
+add v0.4s, v1.4s, v2.4s
+add v0.2d, v1.2d, v2.2d
 S
 clang -c -arch arm64 -march=armv8-a+crypto "$T/ops.s" -o "$T/ops.o"
 otool -t "$T/ops.o" | awk '/^[0-9a-f]+[ \t]/{for (i = 2; i <= NF; i++) print $i}' > "$T/asm.txt"
 printf '%s\n' 4e284820 4e285820 4e286820 4e287820 5e020020 5e021020 5e022020 5e023020 5e024020 5e025020 5e026020 \
-  5e280820 5e281820 5e282820 0ee2e020 4ee2e020 > "$T/want.txt"
-diff "$T/asm.txt" "$T/want.txt" && echo "opcodes: the 16 the test uses are what clang assembles"
+  5e280820 5e281820 5e282820 0ee2e020 4ee2e020 6e221c20 4ea21c20 4ea28420 4ee28420 > "$T/want.txt"
+diff "$T/asm.txt" "$T/want.txt" && echo "opcodes: the 20 the test uses are what clang assembles"
 clang -O1 -Wall -march=armv8-a+crypto "$D/test.c" -o "$T/test" && "$T/test"
