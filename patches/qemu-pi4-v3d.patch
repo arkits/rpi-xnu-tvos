@@ -1,0 +1,440 @@
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -114,6 +114,20 @@
+     }
+ 
+     /*
++     * rpi-xnu: the V3D GPU (hw/misc/bcm2711_v3d.c): hub, core 0 and its bus bridge, interrupt SPI 74.
++     */
++    {
++        DeviceState *v3d = qdev_new("bcm2711-v3d");
++
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(v3d), &error_fatal);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(v3d), 0, 0xfec00000, 10);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(v3d), 1, 0xfec04000, 10);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(v3d), 2, 0xfec11000, 10);
++        sysbus_connect_irq(SYS_BUS_DEVICE(v3d), 0,
++                           qdev_get_gpio_in(DEVICE(&soc->peripherals), 74)); /* the GIC's inputs are passed to it */
++    }
++
++    /*
+      * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
+      * which QEMU does not model. -device virtio-net-device plugs into it. No interrupt: the kernel's
+      * driver (bsd/dev/arm/tvpi_vnet.c) polls.
+--- a/hw/misc/bcm2835_powermgt.c
++++ b/hw/misc/bcm2835_powermgt.c
+@@ -23,7 +23,11 @@
+ #define R_RSTS 0x20
+ #define V_RSTS_POWEROFF 0x555 /* Linux uses partition 63 to indicate halt. */
+ #define R_WDOG 0x24
++#define R_GRAFX 0x10c
+ 
++/* rpi-xnu: PM_GRAFX, whose bit 6 takes the BCM2711's V3D out of reset (hw/misc/bcm2711_v3d.c reads it) */
++uint32_t bcm2711_pm_grafx;
++
+ static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+ {
+@@ -40,6 +44,9 @@
+     case R_WDOG:
+         res = s->wdog;
+         break;
++    case R_GRAFX:
++        res = bcm2711_pm_grafx;
++        break;
+ 
+     default:
+         qemu_log_mask(LOG_UNIMP,
+@@ -88,6 +95,9 @@
+                       "bcm2835_powermgt_write: WDOG\n");
+         s->wdog = value;
+         break;
++    case R_GRAFX:
++        bcm2711_pm_grafx = value;
++        break;
+ 
+     default:
+         qemu_log_mask(LOG_UNIMP,
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -94,6 +94,7 @@
+   'bcm2835_thermal.c',
+   'bcm2835_cprman.c',
+   'bcm2835_powermgt.c',
++  'bcm2711_v3d.c',
+ ))
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+--- /dev/null
++++ b/hw/misc/bcm2711_v3d.c
+@@ -0,0 +1,370 @@
++/*
++ * rpi-xnu: a small model of the BCM2711's V3D 4.2 GPU, enough to check a driver's first steps:
++ * the power and bridge sequence, the ident registers, the MMU's page table and the TFU (the
++ * texture formatting unit, which copies an image from one memory layout to another).
++ * Control lists (binning and rendering) are not modelled: a write that would start one is logged.
++ *
++ * Register layout after Linux's drivers/gpu/drm/v3d/v3d_regs.h, image layouts after Mesa's
++ * src/broadcom/common/v3d_tiling.c.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "system/address-spaces.h"
++#include "qom/object.h"
++
++#define TYPE_BCM2711_V3D "bcm2711-v3d"
++OBJECT_DECLARE_SIMPLE_TYPE(BCM2711V3DState, BCM2711_V3D)
++
++/* PM_GRAFX of the power manager (hw/misc/bcm2835_powermgt.c): bit 6 takes the V3D out of reset. */
++extern uint32_t bcm2711_pm_grafx;
++
++#define HUB_INT_TFUF   (1u << 0)
++#define HUB_INT_TFUC   (1u << 1)
++#define HUB_INT_MMU_CAP (1u << 3)
++#define HUB_INT_MMU_PTI (1u << 4)
++#define HUB_INT_MMU_WRV (1u << 5)
++
++struct BCM2711V3DState {
++    SysBusDevice parent_obj;
++    MemoryRegion hub, core, asb;
++    qemu_irq irq;
++
++    uint32_t asb_m, asb_s;              /* bit 0: stop requested, bit 1: stop acknowledged */
++    uint32_t hub_sts, hub_msk;          /* msk: 1 = masked */
++    uint32_t core_sts, core_msk;
++    uint32_t mmu_ctl, mmu_pt, mmu_illegal, mmuc, vio_addr, vio_id;
++    uint32_t tfu_cs, tfu_su, tfu_icfg, tfu_iia, tfu_ica, tfu_iis, tfu_iua, tfu_ioa, tfu_ios, tfu_coef[4];
++    uint32_t l2tflsta, l2tflend, l2tcactl, slcactl;
++    uint64_t tfu_jobs;
++};
++
++static bool v3d_on(BCM2711V3DState *s, const char *what, hwaddr offset)
++{
++    if ((bcm2711_pm_grafx & (1u << 6)) && !(s->asb_m & 1) && !(s->asb_s & 1)) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "bcm2711_v3d: %s 0x%" HWADDR_PRIx " while off (PM_GRAFX %x, ASB %x %x)\n",
++                  what, offset, bcm2711_pm_grafx, s->asb_m, s->asb_s);
++    fprintf(stderr, "bcm2711_v3d: %s 0x%" HWADDR_PRIx " while the V3D is off (PM_GRAFX %x, ASB M %x S %x)\n",
++            what, offset, bcm2711_pm_grafx, s->asb_m, s->asb_s);
++    return false;
++}
++
++static void v3d_irq(BCM2711V3DState *s)
++{
++    qemu_set_irq(s->irq, (s->hub_sts & ~s->hub_msk) || (s->core_sts & ~s->core_msk));
++}
++
++/* A V3D address to a physical one, through the one-level page table. */
++static bool v3d_translate(BCM2711V3DState *s, uint32_t va, bool write, hwaddr *pa)
++{
++    if (!(s->mmu_ctl & 1)) {
++        *pa = va;
++        return true;
++    }
++    uint32_t pte = 0;
++    address_space_read(&address_space_memory, ((hwaddr)s->mmu_pt << 12) + (hwaddr)(va >> 12) * 4,
++                       MEMTXATTRS_UNSPECIFIED, &pte, 4);
++    pte = le32_to_cpu(pte);
++    if (!(pte & (1u << 28))) {
++        s->hub_sts |= HUB_INT_MMU_PTI;
++        s->vio_addr = va;
++        return false;
++    }
++    if (write && !(pte & (1u << 29))) {
++        s->hub_sts |= HUB_INT_MMU_WRV;
++        s->vio_addr = va;
++        return false;
++    }
++    *pa = ((hwaddr)(pte & 0xffffff) << 12) | (va & 0xfff);
++    return true;
++}
++
++static bool v3d_rw32(BCM2711V3DState *s, uint32_t va, uint32_t *val, bool write)
++{
++    hwaddr pa;
++
++    if (!v3d_translate(s, va, write, &pa)) {
++        return false;
++    }
++    if (write) {
++        uint32_t v = cpu_to_le32(*val);
++        address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, &v, 4);
++    } else {
++        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, val, 4);
++        *val = le32_to_cpu(*val);
++    }
++    return true;
++}
++
++/* Byte offset of a 32-bit pixel in an image stored as the given TFU output format (3..7). */
++static uint32_t v3d_tiled_offset(unsigned fmt, uint32_t padded_h, uint32_t x, uint32_t y)
++{
++    uint32_t in_utile = (x & 3) * 4 + (y & 3) * 16;
++
++    if (fmt == 3) {             /* lineartile: one row or one column of 4x4-pixel utiles */
++        return 64 * (x / 4 + y / 4) + in_utile;
++    }
++    uint32_t in_block = ((x & 4) ? 64 : 0) + ((y & 4) ? 128 : 0) + in_utile;
++    uint32_t bx = x / 8, by = y / 8;
++    if (fmt == 4 || fmt == 5) { /* UBLINEAR, 1 or 2 columns of 8x8-pixel blocks */
++        return 256 * (by * (fmt - 3) + bx) + in_block;
++    }
++    /* UIF: columns 4 blocks wide; with XOR, every other column is shifted by 16 rows */
++    if (fmt == 7 && ((bx / 4) & 1)) {
++        by ^= 0x10;
++    }
++    uint32_t rows = padded_h / 8;
++    return 256 * ((bx / 4) * rows * 4 + (bx & 3) + by * 4) + in_block;
++}
++
++static void v3d_tfu_run(BCM2711V3DState *s)
++{
++    uint32_t w = s->tfu_ios & 0xffff, h = s->tfu_ios >> 16;
++    unsigned ifmt = (s->tfu_icfg >> 18) & 15, ttype = (s->tfu_icfg >> 9) & 0x7f;
++    unsigned nummm = (s->tfu_icfg >> 5) & 15, opad = s->tfu_icfg >> 22;
++    unsigned ofmt = (s->tfu_ioa >> 3) & 7;
++    uint32_t src = s->tfu_iia, dst = s->tfu_ioa & ~0x3fu;
++    uint32_t ipad = s->tfu_iis * 8, opadded = ((h + 7) & ~7u) + opad * 8;
++    bool ok = true;
++
++    s->tfu_jobs++;
++    if (ttype != 4 || nummm || (ifmt != 0 && ifmt < 11) || ofmt < 3 || (s->tfu_coef[0] >> 31) || !w || !h) {
++        fprintf(stderr, "bcm2711_v3d: TFU job not modelled (ICFG %x IOA %x IOS %x): no completion\n",
++                s->tfu_icfg, s->tfu_ioa, s->tfu_ios);
++        return;
++    }
++    for (uint32_t y = 0; y < h && ok; y++) {
++        for (uint32_t x = 0; x < w && ok; x++) {
++            uint32_t from = ifmt == 0 ? (y * s->tfu_iis + x) * 4 : v3d_tiled_offset(ifmt - 8, ipad, x, y);
++            uint32_t pixel;
++            ok = v3d_rw32(s, src + from, &pixel, false) &&
++                 v3d_rw32(s, dst + v3d_tiled_offset(ofmt, opadded, x, y), &pixel, true);
++        }
++    }
++    if (ok) {
++        s->hub_sts |= HUB_INT_TFUC;
++    } else {
++        fprintf(stderr, "bcm2711_v3d: TFU job stopped by the MMU at %x\n", s->vio_addr);
++    }
++    v3d_irq(s);
++}
++
++static uint64_t v3d_hub_read(void *opaque, hwaddr offset, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    if (!v3d_on(s, "hub read", offset)) {
++        return 0xdeadbeef;
++    }
++    switch (offset) {
++    case 0x0000: return 0;                      /* AXICFG */
++    case 0x0004: return 0;                      /* UIFCFG */
++    case 0x0008: return 0x42554804;             /* IDENT0 (value made up) */
++    case 0x000c: return (1u << 17) | (1u << 8) | (2u << 4) | 4; /* IDENT1: 4.2, one core, TFU */
++    case 0x0010: return 1u << 8;                /* IDENT2: MMU */
++    case 0x0014: return 14u << 8;               /* IDENT3 */
++    case 0x0050: return s->hub_sts;
++    case 0x005c: return s->hub_msk;
++    case 0x0400: return s->tfu_cs;
++    case 0x0404: return s->tfu_su;
++    case 0x0408: return s->tfu_icfg;
++    case 0x040c: return s->tfu_iia;
++    case 0x0410: return s->tfu_ica;
++    case 0x0414: return s->tfu_iis;
++    case 0x0418: return s->tfu_iua;
++    case 0x041c: return s->tfu_ioa;
++    case 0x0420: return s->tfu_ios;
++    case 0x0424 ... 0x0430: return s->tfu_coef[(offset - 0x424) / 4];
++    case 0x1000: return s->mmuc & 1;
++    case 0x1200: return s->mmu_ctl;
++    case 0x1204: return s->mmu_pt;
++    case 0x122c: return s->vio_id;
++    case 0x1230: return s->mmu_illegal;
++    case 0x1234: return s->vio_addr;
++    case 0x1238: return (6u << 8) | (2u << 4) | 1; /* 36-bit physical, 32-bit virtual */
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: hub read 0x%" HWADDR_PRIx "\n", offset);
++        return 0;
++    }
++}
++
++static void v3d_hub_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    if (!v3d_on(s, "hub write", offset)) {
++        return;
++    }
++    switch (offset) {
++    case 0x0058: s->hub_sts &= ~value; break;
++    case 0x0060: s->hub_msk |= value; break;
++    case 0x0064: s->hub_msk &= ~value; break;
++    case 0x0400: break;
++    case 0x0404: s->tfu_su = value; break;
++    case 0x0408:
++        s->tfu_icfg = value;
++        if (value & 1) {
++            v3d_tfu_run(s);
++        }
++        break;
++    case 0x040c: s->tfu_iia = value; break;
++    case 0x0410: s->tfu_ica = value; break;
++    case 0x0414: s->tfu_iis = value; break;
++    case 0x0418: s->tfu_iua = value; break;
++    case 0x041c: s->tfu_ioa = value; break;
++    case 0x0420: s->tfu_ios = value; break;
++    case 0x0424 ... 0x0430: s->tfu_coef[(offset - 0x424) / 4] = value; break;
++    case 0x1000: s->mmuc = value & 1; break;
++    case 0x1200: s->mmu_ctl = value & ~((1u << 2) | (1u << 7)); break; /* a TLB clear ends at once */
++    case 0x1204: s->mmu_pt = value; break;
++    case 0x1230: s->mmu_illegal = value; break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: hub write 0x%" HWADDR_PRIx " = %" PRIx64 "\n", offset, value);
++        break;
++    }
++    v3d_irq(s);
++}
++
++static uint64_t v3d_core_read(void *opaque, hwaddr offset, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    if (!v3d_on(s, "core read", offset)) {
++        return 0xdeadbeef;
++    }
++    switch (offset) {
++    case 0x0000: return 0x04443356;             /* IDENT0: "V3D", version 4 */
++    case 0x0004: return 0x81001422;             /* IDENT1: revision 2 (other fields made up) */
++    case 0x0008: return 0x40078121;             /* IDENT2 (made up) */
++    case 0x0024: return s->slcactl;
++    case 0x0030: return s->l2tcactl & ~1u;
++    case 0x0034: return s->l2tflsta;
++    case 0x0038: return s->l2tflend;
++    case 0x0050: return s->core_sts;
++    case 0x005c: return s->core_msk;
++    case 0x0f20: return 0;                      /* ERR_STAT */
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: core read 0x%" HWADDR_PRIx "\n", offset);
++        return 0;
++    }
++}
++
++static void v3d_core_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    if (!v3d_on(s, "core write", offset)) {
++        return;
++    }
++    switch (offset) {
++    case 0x0024: s->slcactl = value; break;
++    case 0x0030: s->l2tcactl = value; break;
++    case 0x0034: s->l2tflsta = value; break;
++    case 0x0038: s->l2tflend = value; break;
++    case 0x0058: s->core_sts &= ~value; break;
++    case 0x0060: s->core_msk |= value; break;
++    case 0x0064: s->core_msk &= ~value; break;
++    case 0x0108: case 0x010c: case 0x0138: case 0x013c: /* CT0EA, CT1EA, CT0QEA, CT1QEA */
++        fprintf(stderr, "bcm2711_v3d: control list started (core 0x%" HWADDR_PRIx " = %" PRIx64 "): not modelled\n",
++                offset, value);
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm2711_v3d: core write 0x%" HWADDR_PRIx " = %" PRIx64 "\n", offset, value);
++        break;
++    }
++    v3d_irq(s);
++}
++
++/* The bridge between the V3D and the system bus: a stop request is acknowledged at once. */
++static uint64_t v3d_asb_read(void *opaque, hwaddr offset, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    switch (offset) {
++    case 0x08: return s->asb_s;
++    case 0x0c: return s->asb_m;
++    case 0x20: return 0x62726467;               /* "BRDG" */
++    default: return 0;
++    }
++}
++
++static void v3d_asb_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
++{
++    BCM2711V3DState *s = opaque;
++
++    if ((value >> 24) != 0x5a) {
++        fprintf(stderr, "bcm2711_v3d: ASB write 0x%" HWADDR_PRIx " without the password\n", offset);
++        return;
++    }
++    uint32_t v = (value & 1) ? 3 : 0;
++    if (offset == 0x08) {
++        s->asb_s = v;
++    } else if (offset == 0x0c) {
++        s->asb_m = v;
++    }
++}
++
++static const MemoryRegionOps v3d_hub_ops = {
++    .read = v3d_hub_read, .write = v3d_hub_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4, .impl.max_access_size = 4,
++};
++static const MemoryRegionOps v3d_core_ops = {
++    .read = v3d_core_read, .write = v3d_core_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4, .impl.max_access_size = 4,
++};
++static const MemoryRegionOps v3d_asb_ops = {
++    .read = v3d_asb_read, .write = v3d_asb_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4, .impl.max_access_size = 4,
++};
++
++static void v3d_reset(DeviceState *dev)
++{
++    BCM2711V3DState *s = BCM2711_V3D(dev);
++
++    s->asb_m = s->asb_s = 3;                    /* stopped, as the firmware leaves it */
++    s->hub_sts = s->core_sts = 0;
++    s->hub_msk = s->core_msk = ~0u;
++    s->mmu_ctl = s->mmu_pt = s->mmu_illegal = s->mmuc = s->vio_addr = s->vio_id = 0;
++    s->tfu_cs = s->tfu_icfg = 0;
++}
++
++static void v3d_init(Object *obj)
++{
++    BCM2711V3DState *s = BCM2711_V3D(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->hub, obj, &v3d_hub_ops, s, "bcm2711-v3d-hub", 0x4000);
++    memory_region_init_io(&s->core, obj, &v3d_core_ops, s, "bcm2711-v3d-core", 0x4000);
++    memory_region_init_io(&s->asb, obj, &v3d_asb_ops, s, "bcm2711-v3d-asb", 0x24);
++    sysbus_init_mmio(sbd, &s->hub);
++    sysbus_init_mmio(sbd, &s->core);
++    sysbus_init_mmio(sbd, &s->asb);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static void v3d_class_init(ObjectClass *klass, const void *data)
++{
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), v3d_reset);
++}
++
++static const TypeInfo v3d_info = {
++    .name = TYPE_BCM2711_V3D,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BCM2711V3DState),
++    .instance_init = v3d_init,
++    .class_init = v3d_class_init,
++};
++
++static void v3d_register_types(void)
++{
++    type_register_static(&v3d_info);
++}
++
++type_init(v3d_register_types)

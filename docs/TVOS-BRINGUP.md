@@ -762,3 +762,52 @@ What it took, besides the persona fix of section 23 (which any app with a data c
 Another app goes the same way: a directory like `userland/hello` and a copy in `prepare-tvos-root.sh`, with its
 bundle ID added to the LaunchServices check. Apps installed the App Store way (installd, `/var/containers/Bundle`)
 were not tried.
+
+## 25. The Pi 4's GPU
+
+tvOS draws the Home screen on the CPU because nothing drives the Pi 4's GPU, a Broadcom V3D 4.2 ("VideoCore VI").
+The plan is OpenGL ES, which CoreAnimation still knows how to use, and not Metal:
+
+| Piece | What it is | State |
+|---|---|---|
+| Kernel driver | `iokit/Kernel/MiniV3D.cpp`, after Linux's `drivers/gpu/drm/v3d` | first steps, below |
+| Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS | not yet |
+| A stand-in for libdrm | Mesa's Linux requests as IOKit calls (HakiOS has one for Adreno) | not yet |
+| EAGL | HakiOS's `eagl.c`: CoreAnimation's OpenGL ES calls to Mesa | not yet |
+
+The target is 1080p at 60 frames a second, drawn by the GPU. The V3D cannot fill a 4K screen 60 times a second;
+the display hardware (the HVS) can scale 1080p to 4K for free.
+
+### First steps of the driver
+
+`MiniV3D.cpp` runs once, 20 s after IOKit starts (`v3d_wait=N`), and writes `v3d:` lines to the console, one before
+each step. `v3d=0` leaves the GPU alone.
+
+1. **Power.** As Linux's `bcm2835_asb_power_on()` does on the BCM2711:
+   - the V3D's clock in the clock manager (`CM_V3DCTL` at 0xfe101038), and the firmware asked for it at its maximum
+     rate (clock 5);
+   - the reset bit in the power manager (`PM_GRAFX` bit 6 at 0xfe10010c);
+   - the two bridges to the system bus (0xfec11008 and 0xfec1100c): clear the stop request, wait for the
+     acknowledgement to drop.
+2. **Ident.** The hub at 0xfec00000 and core 0 at 0xfec04000. The driver goes on only for a V3D 4.2 with one core,
+   a TFU and an MMU.
+3. **The MMU.** The V3D reaches memory only through its own MMU: one table of 4 KiB pages for its 4 GiB of
+   addresses, 4 MiB in one piece. An entry is the physical page number with bit 28 (valid) and bit 29 (writable).
+4. **Two TFU jobs.** The TFU (texture formatting unit) copies an image from one memory layout to another. The test
+   copies a 64x64 and a 1920x1080 image from rows into UIF, the tiled layout of textures and render targets, and
+   looks for every pixel where Mesa's layout code (`v3d_tiling.c`) puts it. It also reports the megapixels a second.
+
+The V3D doesn't see the CPU's caches, so the driver flushes the memory they share around each job. QEMU has no
+caches, so a missing flush would show only on the Pi.
+
+### Testing without a Pi
+
+QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the
+MMU's page-table walk and TFU copies of 32-bit pixels. A register read while the V3D is off returns `deadbeef` and
+is logged. Control lists (binning and rendering) aren't modelled.
+
+`scripts/test-v3d.sh` boots the USB image and waits for `v3d: PASS`. `V3D_BREAK=1` skips the bridges and
+`V3D_BREAK=2` maps the TFU's destination read-only; both must end in `FAIL`, and do.
+
+The model is this project's reading of Linux and Mesa. A pass in QEMU says the driver does what it means to. Only
+the Pi says whether the meaning is right.
