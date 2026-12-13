@@ -473,6 +473,7 @@ The slot has no interrupt; wiring one to the GIC from the machine's init hit an 
   rings every millisecond (`vnet_poll_us`). A second after boot the driver gives en0 QEMU user networking's address
   (10.0.2.15/24) and a default route through 10.0.2.2: `SIOCAIFADDR` and an `RTM_ADD` on a routing socket from inside
   the kernel. `vnet=0` disables it. On a real Pi it must stay off, because 0xFD580000 is GENET's registers there.
+  (The Pi's own Ethernet, and QEMU's model of it, are section 26.)
 - **configd: libtvpi.** configd's interface namer only knows interfaces from IOKit's `IONetworkInterface`, which
   this kernel doesn't have. So IPConfiguration never manages en0, IPMonitor never makes it primary, and
   mDNSResponder has no DNS server. libtvpi is now injected into configd as well (`EXEC_INJECT_DEFAULT`). Inside
@@ -1049,3 +1050,101 @@ each frame into a page is 5-6.5 ms of it.
 The model is this project's reading of Linux and Mesa, and it draws nothing. A pass in QEMU says the driver and
 Mesa do what they mean to. Whether the V3D draws what Mesa asks for, and how fast, only the Pi says: there the
 `gltest:` lines carry the pixels and the frame times.
+
+## 26. Ethernet: GENET on the Pi 4
+
+The Pi 4B's wired Ethernet is a Broadcom GENET v5 MAC inside the BCM2711, at 0xFD580000 (device tree
+`ethernet@7d580000`, `brcm,bcm2711-genet-v5`), and a Broadcom BCM54213PE PHY on the MAC's MDIO bus at address 1,
+connected over RGMII (`phy-mode = "rgmii-rxid"`). `bsd/dev/arm/bcm_genet.c` drives both and attaches `en0`;
+its DHCP client (`bsd/dev/arm/tvpi_dhcp.h`) gives `en0` its address. It is on by default. No boot-arg is needed on
+the Pi (hardware builds already have `vnet=0`); `genet=0` turns it off.
+
+**The driver** follows U-Boot's `drivers/net/bcmgenet.c`, a small polled driver for the same MAC, and Linux's
+`bcmgenet.c`, `bcmmii.c` and `drivers/net/phy/broadcom.c`, and uses their register names.
+- Reset: RBUF flush, UMAC soft reset with the RGMII loopback on (it keeps the RX clock stable), MIB counters,
+  1536-byte frames, RBUF's 2-byte alignment (the IP header lands 4-byte aligned), all interrupts masked.
+- One receive ring and one transmit ring: ring 16, the default queue. Each uses the first 128 of GENET's 256
+  descriptors. GENET keeps its descriptors in registers. The buffers are static, 2 KiB each, and aligned so no
+  cache line is shared with anything else.
+- GENET's DMA does not snoop the A72's caches. A transmit buffer is cleaned to the point of coherency before its
+  descriptor is written. A receive buffer is cleaned and invalidated before it goes back to GENET, and again
+  before it is read.
+- The station address comes from the firmware first: mailbox tag `GET_BOARD_MAC_ADDRESS`, the same OTP value
+  the firmware writes into the device tree as `local-mac-address`. If that fails, it uses what the firmware left
+  in UMAC_MAC0/1, and failing that a random locally administered address. The address filter (MDF) holds
+  broadcast, our address and the multicast groups joined; past 17 entries it goes promiscuous, as Linux does.
+- The PHY: soft reset, then the RGMII clock delays as Linux sets them for `rgmii-rxid`. The PHY delays RXC
+  (AUXCTL MISC shadow, RGMII skew on) and turns its own TX clock delay off (shadow 0x03, GTXCLK). The MAC's
+  "ID mode" delays TXC. Then autonegotiation at 10/100/1000 with pause. GENET has no 1000 half duplex.
+- A kernel thread polls, as `tvpi_vnet` does: both rings every millisecond, and the PHY's link every 500 ms.
+  On link up it sets the UMAC's speed and duplex and enables TX and RX; that is the `genet: link up, ...` line.
+  `ifconfig en0` shows the media (`SIOCGIFMEDIA`), and link changes are posted as `KEV_DL_LINK_ON/OFF`.
+
+**DHCP inside the kernel.** configd only manages interfaces that IOKit's `IONetworkInterface` names (section 19),
+and the console root has no DHCP client, so the driver's thread runs one.
+- It builds DISCOVER and REQUEST frames itself and sends them with the driver's raw transmit. It takes the
+  replies (UDP to port 68) off the receive path.
+- With an ACK it sets the address with `SIOCAIFADDR` and the default route with `RTM_ADD`, the way ifconfig and
+  route do.
+- It renews at T1 and drops the address when the lease ends. On link up it starts again, asking for the address
+  it had.
+- The lease is in sysctl `net.tvpi_lease` (`en0 <address> <mask> <router> <dns>`). libtvpi's configd part now
+  takes the router and DNS server from there, and falls back to QEMU's .2 and .3 when the lease is not there.
+
+**QEMU.** `patches/qemu-pi4-genet.patch` (applied by `scripts/build-qemu.sh`) adds `hw/net/bcm2711_genet.c`: GENET
+v5 and a BCM54213PE. `RPX_GENET=1` puts it at 0xFD580000, on SPIs 157 and 158, in place of the virtio-net slot.
+It takes the first `-nic`, e.g. `-nic user`. The model has:
+- the registers above, MDIO and the PHY's MII, AUXCTL and shadow registers;
+- autonegotiation that ends at once at 1000 Mb/s full duplex, with the link following QEMU's link state;
+- ring 16's descriptors, indices and descriptor pointers, with DMA to and from guest memory;
+- the RBUF options, CRC forwarding and the MDF filter, and INTRL2.
+
+The firmware mailbox's board MAC address is made the NIC's, as on a Pi. The model does not have rings 0-15,
+checksum offload, the hardware filter block or flow control.
+
+**Tests.**
+
+| Test | What it does | Result |
+|---|---|---|
+| `scripts/test-ethernet.sh` | console root, `vnet=0`, `RPX_GENET=1 -nic user`. The kernel's self-test (`nettest=1`) pings the router once it has a lease, then fetches a page with a random token and 2 MiB of random bytes from an HTTP server the script runs on the host | PASS in about 11 s: PHY `600d:84a2`, link up at 1000, lease 10.0.2.15/24 with router 10.0.2.2 and DNS 10.0.2.3, ping 3/3, the token, 2 MiB with the right FNV-1a; 1,473 frames in, 756 out, both rings round many times, no errors |
+| `tools/cachecheck/run.sh` with `genet=0xfd580000` | the cache checker, now also following GENET's descriptor and index registers: `DMA_TX_DIRTY`, `DMA_RX_DIRTY`, `DMA_RX_STALE` (see the plugin's header) | normal build: no reports of any kind over a lease, a ping and 512 KiB in (375 frames in, 217 out). `genet_nosync=1`: 226 `DMA_TX_DIRTY` and 44,597 `DMA_RX_STALE`, so the checker sees a missing clean or invalidate. `DMA_RX_DIRTY` stays 0 there because the CPU never writes a receive buffer |
+| tvOS in QEMU over GENET | the USB tvOS image (a clone, `snapshot=on`), `vnet=0`, `RPX_GENET=1` | Home in 248 s. The kernel's lease and a 3/3 ping, then the system's own traffic: 57,820 packets in the capture, DNS for time.apple.com, gateway.icloud.com, OCSP, updates and the CDN answered by 10.0.2.3, and 264 TCP connections opened (SYN and SYN-ACK), most to Apple's 17.253.x. The image still has the old libtvpi, so configd gets QEMU's .2/.3, not the lease |
+| the virtio slot, no `RPX_GENET` | the old path | `tvpi_vnet` attaches en0 as before; `bcm_genet` says nothing |
+
+`tvpi_vnet` sent its frames from 00:00:00:00:00:00. The link-layer address it set after `ifnet_attach` never
+reached the framer, and QEMU's virtio-net, left promiscuous, hid it. Both drivers now pass the address to
+`ifnet_attach`. GENET's filter showed the bug: slirp's ARP replies went to 00:00:00:00:00:00 and were dropped.
+
+**Boot-args.**
+
+| Boot-arg | Effect |
+|---|---|
+| `genet=0` | off |
+| `genet_mac=xx:..:xx` | the station address |
+| `genet_phy=N` | the PHY's MDIO address (default 1; 32 scans) |
+| `genet_rgmii=0` | the default: Linux's `rgmii-rxid` |
+| `genet_rgmii=1` | the PHY delays both clocks, MAC ID mode off |
+| `genet_rgmii=2` | U-Boot's way: MAC ID mode off, the PHY's delays left as the firmware left them |
+| `genet_speed=100` | advertise at most 100 Mb/s (also takes 10) |
+| `genet_dhcp=0` | leave en0 unconfigured |
+| `genet_trace=N` | log the first N frames each way |
+| `genet_poll_us=N` | how often the rings are looked at |
+| `nettest=1`, `nettest_http=a.b.c.d:port/path[,...]` | the self-test |
+| `genet_nosync=1` | skip the DMA cache maintenance, only to show that the checker finds it |
+
+**Not yet run on a Pi.** QEMU proves the register sequence, the rings and the DHCP client. It cannot prove:
+- **The RGMII delays.** If the delays are wrong, the link comes up but no frame gets through: no DHCP offer,
+  `rx 0` or receive errors with `genet_trace`. Linux and U-Boot do this differently. Linux runs with MAC ID mode
+  on and the PHY's TX delay off; U-Boot runs with ID mode off. The default is Linux's way; `genet_rgmii=1` and
+  `=2` are the other two.
+- **The PHY's timing.** Autonegotiation takes 2-3 s on a real link. The link poll waits for it, and DHCP starts
+  only at link up. A slow DHCP server is retried at 1, 2, 4, 8 and then every 16 s.
+- **The MAC address.** It should be the board's own (`dc:a6:32:...`, `e4:5f:01:...`, `d8:3a:dd:...`) with
+  `(firmware)` after it. `(random)` means the mailbox call failed.
+- **The caches.** QEMU has none. The checker covers the order of the cleans and invalidates; it cannot cover a
+  PoC that is not where the driver thinks it is.
+- **The rest.** GENET's clocks and power are left as the firmware set them, as U-Boot leaves them. A full
+  1 Gb/s stream on a 1 ms poll can outrun 128 receive buffers.
+
+Left over: interrupts (SPIs 157/158) instead of the poll, checksum offload, and an ARP check that the
+leased address is not taken. Settings still does not show en0 (section 19).

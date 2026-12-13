@@ -1,0 +1,742 @@
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -23,6 +23,7 @@
+ #include "qom/object.h"
+ #include "hw/arm/bcm2838.h"
+ #include "hw/core/sysbus.h"
++#include "net/net.h"
+ #include "hw/misc/unimp.h"
+ #include "qemu/timer.h"
+ #include "system/address-spaces.h"
+@@ -265,9 +266,30 @@
+     rpx_hvs_init(&soc->peripherals.parent_obj.fb);
+ 
+     /*
+-     * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet,
+-     * which QEMU does not model. -device virtio-net-device plugs into it. No interrupt: the kernel's
+-     * driver (bsd/dev/arm/tvpi_vnet.c) polls.
++     * rpi-xnu: RPX_GENET=1 puts the Pi 4's own Ethernet at 0xfd580000: GENET v5 and its BCM54213PE PHY
++     * (hw/net/bcm2711_genet.c), on GIC SPIs 157 and 158, taking the first -nic (e.g. -nic user). The
++     * firmware's board MAC address (mailbox tag 0x00010003) is made the NIC's, as on a real Pi.
++     */
++    if (getenv("RPX_GENET")) {
++        DeviceState *genet = qdev_new("bcm2711-genet");
++
++        qemu_configure_nic_device(genet, true, NULL);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(genet), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(genet), 0, 0xfd580000);
++        sysbus_connect_irq(SYS_BUS_DEVICE(genet), 0, qdev_get_gpio_in(DEVICE(&soc->peripherals), 157));
++        sysbus_connect_irq(SYS_BUS_DEVICE(genet), 1, qdev_get_gpio_in(DEVICE(&soc->peripherals), 158));
++        {
++            /* after realize: the address it was given, or the one it picked */
++            g_autofree char *mac = object_property_get_str(OBJECT(genet), "mac", &error_fatal);
++            uint8_t *a = soc->peripherals.parent_obj.property.macaddr.a;
++
++            sscanf(mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
++        }
++    } else
++    /*
++     * rpi-xnu: a virtio-mmio slot (virtio 1.0, not legacy) where a real Pi 4 has its GENET Ethernet.
++     * -device virtio-net-device plugs into it. No interrupt: the kernel's driver (bsd/dev/arm/tvpi_vnet.c)
++     * polls.
+      */
+     {
+         DeviceState *vmmio = qdev_new("virtio-mmio");
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -24,6 +24,7 @@
+ system_ss.add(when: 'CONFIG_OPENCORES_ETH', if_true: files('opencores_eth.c'))
+ system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_EMAC', if_true: files('allwinner_emac.c'))
++system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2711_genet.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_SUN8I_EMAC', if_true: files('allwinner-sun8i-emac.c'))
+ system_ss.add(when: 'CONFIG_IMX_FEC', if_true: files('imx_fec.c'))
+ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-emac.c'))
+--- /dev/null
++++ b/hw/net/bcm2711_genet.c
+@@ -0,0 +1,685 @@
++/*
++ * rpi-xnu: a model of the Raspberry Pi 4's Ethernet: Broadcom GENET v5 (BCM2711, 0xfd580000) and the
++ * BCM54213PE PHY behind it on MDIO address 1.
++ *
++ * Enough of the hardware for a driver written for the real one (rpi-xnu's bsd/dev/arm/bcm_genet.c, and in
++ * spirit U-Boot's drivers/net/bcmgenet.c and Linux's drivers/net/ethernet/broadcom/genet) to run unchanged:
++ *
++ *  - SYS, EXT (RGMII out-of-band control), RBUF, UMAC (command, MAC address, MDF address filter, MIB
++ *    reset, TX flush) registers, kept as written;
++ *  - the UMAC's MDIO controller and a BCM54213PE on it: the MII registers with autonegotiation that ends
++ *    at once at 1000 Mb/s full duplex, the link following QEMU's link state (set_link), and the AUXCTL and
++ *    0x1c shadow registers Broadcom's PHY drivers use for the RGMII delays;
++ *  - the default queue, ring 16, of both DMA engines, with their descriptors in the register file (256 a
++ *    direction, three words each), producer/consumer indices and the descriptor pointer that walks from the
++ *    ring's start to its end and wraps; frames move by DMA to and from guest memory at the descriptors'
++ *    addresses (on the BCM2711, GENET sees physical memory one to one);
++ *  - receive: the RBUF 2-byte alignment and 64-byte status block options, CRC forwarding, the broadcast
++ *    and multicast status bits, and the UMAC address filter (promiscuous, the MDF table, or with the
++ *    table off the station address, broadcast and multicast);
++ *  - INTRL2_0 / INTRL2_1 status and masks, on GIC SPIs 157 and 158.
++ *
++ * Not modelled: rings 0-15, the hardware filter block, checksum offload and transmit status blocks
++ * (TBUF_64B), flow control, MIB counters, wake-on-LAN, EEE.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/log.h"
++#include "qapi/error.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "net/net.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "qom/object.h"
++#include <zlib.h>
++
++#define TYPE_BCM2711_GENET "bcm2711-genet"
++OBJECT_DECLARE_SIMPLE_TYPE(Bcm2711GenetState, BCM2711_GENET)
++
++#define GENET_SIZE          0x10000
++
++/* SYS */
++#define SYS_REV_CTRL        0x0000
++#define SYS_PORT_CTRL       0x0004
++#define SYS_RBUF_FLUSH_CTRL 0x0008
++/* EXT */
++#define EXT_RGMII_OOB_CTRL  0x008c
++/* INTRL2 */
++#define INTRL2_0            0x0200
++#define INTRL2_1            0x0240
++#define  INTRL2_CPU_STAT        0x00
++#define  INTRL2_CPU_SET         0x04
++#define  INTRL2_CPU_CLEAR       0x08
++#define  INTRL2_CPU_MASK_STATUS 0x0c
++#define  INTRL2_CPU_MASK_SET    0x10
++#define  INTRL2_CPU_MASK_CLEAR  0x14
++#define IRQ_RXDMA_DONE      (7u << 13)  /* MBDONE, PDONE, BDONE */
++#define IRQ_TXDMA_DONE      (7u << 16)
++#define IRQ_MDIO_DONE       (1u << 23)
++#define IRQ_MDIO_ERROR      (1u << 24)
++#define IRQ_LINK_UP         (1u << 4)
++#define IRQ_LINK_DOWN       (1u << 5)
++/* RBUF */
++#define RBUF_CTRL           0x0300
++#define  RBUF_64B_EN            (1u << 0)
++#define  RBUF_ALIGN_2B          (1u << 1)
++/* UMAC */
++#define UMAC_CMD            0x0808
++#define  CMD_TX_EN              (1u << 0)
++#define  CMD_RX_EN              (1u << 1)
++#define  CMD_PROMISC            (1u << 4)
++#define  CMD_CRC_FWD            (1u << 6)
++#define  CMD_SW_RESET           (1u << 13)
++#define  CMD_LCL_LOOP_EN        (1u << 15)
++#define UMAC_MAC0           0x080c
++#define UMAC_MAC1           0x0810
++#define UMAC_MDIO_CMD       0x0e14
++#define  MDIO_START_BUSY        (1u << 29)
++#define  MDIO_READ_FAIL         (1u << 28)
++#define  MDIO_RD                (2u << 26)
++#define  MDIO_WR                (1u << 26)
++#define UMAC_MDF_CTRL       0x0e50
++#define UMAC_MDF_ADDR       0x0e54
++#define MDF_FILTERS         17
++
++/* DMA: descriptors, then 17 rings of registers, then the engine's own */
++#define RDMA_BASE           0x2000
++#define TDMA_BASE           0x4000
++#define DESC_SIZE           12
++#define NDESC               256
++#define RING_REGS(base, q)  ((base) + NDESC * DESC_SIZE + (q) * 0x40)
++#define DMA_REGS(base)      ((base) + NDESC * DESC_SIZE + 17 * 0x40)
++#define DEFAULT_Q           16
++/* ring 16's registers */
++#define RX_RING             RING_REGS(RDMA_BASE, DEFAULT_Q)
++#define TX_RING             RING_REGS(TDMA_BASE, DEFAULT_Q)
++#define  RDMA_WRITE_PTR         0x00
++#define  RDMA_PROD_INDEX        0x08
++#define  RDMA_CONS_INDEX        0x0c
++#define  TDMA_READ_PTR          0x00
++#define  TDMA_CONS_INDEX        0x08
++#define  TDMA_PROD_INDEX        0x0c
++#define  DMA_RING_BUF_SIZE      0x10
++#define  DMA_START_ADDR         0x14
++#define  DMA_END_ADDR           0x1c
++/* the engine's registers */
++#define  DMA_RING_CFG           0x00
++#define  DMA_CTRL               0x04
++#define  DMA_STATUS             0x08
++#define   DMA_EN                    (1u << 0)
++#define   DMA_RING_EN(q)            (1u << ((q) + 1))
++#define   DMA_DISABLED              (1u << 0)
++
++/* descriptor length/status word */
++#define DESC_LEN_SHIFT      16
++#define DESC_LEN_MASK       0x0fff
++#define DESC_OWN            0x8000
++#define DESC_EOP            0x4000
++#define DESC_SOP            0x2000
++#define DESC_RX_BRDCAST     0x0040
++#define DESC_RX_MULT        0x0020
++
++#define MAX_FRAME           (16 * KiB)
++
++/* BCM54213PE */
++#define PHY_ID1             0x600d
++#define PHY_ID2             0x84a2
++#define MII_BMCR            0
++#define MII_BMSR            1
++#define MII_ADVERTISE       4
++#define MII_LPA             5
++#define MII_EXPANSION       6
++#define MII_CTRL1000        9
++#define MII_STAT1000        10
++#define MII_ESTATUS         15
++#define MII_AUXCTL          0x18
++#define MII_SHADOW          0x1c
++#define BMCR_RESET          0x8000
++#define BMCR_ANRESTART      0x0200
++#define BMSR_LSTATUS        0x0004
++#define BMSR_ANEGCOMPLETE   0x0020
++
++struct Bcm2711GenetState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq[2];
++    NICState *nic;
++    NICConf conf;
++    uint8_t phy_addr;
++
++    uint32_t regs[GENET_SIZE / 4];
++    unsigned rx_ptr, tx_ptr;       /* descriptor each engine is at */
++    uint8_t tx_frame[MAX_FRAME];
++    unsigned tx_len;
++
++    uint16_t phy[32];
++    uint16_t auxctl[8];
++    uint16_t shadow[32];
++    uint16_t auxctl_read, shadow_read;
++    bool an_done;
++};
++
++static inline uint32_t reg(Bcm2711GenetState *s, hwaddr off)
++{
++    return s->regs[off / 4];
++}
++
++static inline void set_reg(Bcm2711GenetState *s, hwaddr off, uint32_t v)
++{
++    s->regs[off / 4] = v;
++}
++
++static void genet_update_irq(Bcm2711GenetState *s)
++{
++    for (int i = 0; i < 2; i++) {
++        hwaddr b = i ? INTRL2_1 : INTRL2_0;
++        qemu_set_irq(s->irq[i], (reg(s, b + INTRL2_CPU_STAT) & ~reg(s, b + INTRL2_CPU_MASK_STATUS)) != 0);
++    }
++}
++
++static void genet_raise(Bcm2711GenetState *s, uint32_t bits)
++{
++    set_reg(s, INTRL2_0 + INTRL2_CPU_STAT, reg(s, INTRL2_0 + INTRL2_CPU_STAT) | bits);
++    genet_update_irq(s);
++}
++
++/* ---- the PHY ---- */
++
++static bool phy_link(Bcm2711GenetState *s)
++{
++    return !qemu_get_queue(s->nic)->link_down;
++}
++
++static void phy_reset(Bcm2711GenetState *s)
++{
++    memset(s->phy, 0, sizeof(s->phy));
++    memset(s->auxctl, 0, sizeof(s->auxctl));
++    memset(s->shadow, 0, sizeof(s->shadow));
++    s->phy[MII_BMCR] = 0x1140;              /* autonegotiation on, full duplex, 1000 */
++    s->phy[MII_ADVERTISE] = 0x01e1;
++    s->phy[MII_CTRL1000] = 0x0200;
++    s->auxctl[7] = 0x00f0;                  /* MISC: RGMII on, as strapped on the Pi */
++    s->shadow[0x3] = 0x0200;                /* clock control: GTXCLK delay on (the reset value) */
++    s->an_done = true;
++}
++
++static uint16_t phy_read(Bcm2711GenetState *s, unsigned r)
++{
++    bool up = phy_link(s);
++
++    switch (r) {
++    case MII_BMSR:
++        return 0x7949 | (up ? BMSR_LSTATUS : 0) | (up && s->an_done ? BMSR_ANEGCOMPLETE : 0);
++    case 2:
++        return PHY_ID1;
++    case 3:
++        return PHY_ID2;
++    case MII_LPA:
++        return up && s->an_done ? 0x45e1 : 0;     /* acknowledge, pause, 10/100 half and full */
++    case MII_EXPANSION:
++        return 0x0001;
++    case MII_STAT1000:
++        return up && s->an_done ? 0x3800 : 0;     /* partner: 1000 full; local and remote receivers ok */
++    case MII_ESTATUS:
++        return 0x3000;
++    case MII_AUXCTL:
++        return s->auxctl[s->auxctl_read & 7];
++    case MII_SHADOW:
++        return (s->shadow_read << 10) | (s->shadow[s->shadow_read] & 0x3ff);
++    default:
++        return s->phy[r];
++    }
++}
++
++static void phy_write(Bcm2711GenetState *s, unsigned r, uint16_t v)
++{
++    switch (r) {
++    case MII_BMCR:
++        if (v & BMCR_RESET) {
++            phy_reset(s);
++            return;
++        }
++        s->phy[r] = v & ~BMCR_ANRESTART;
++        if (v & BMCR_ANRESTART) {
++            s->an_done = true;
++        }
++        return;
++    case MII_AUXCTL:
++        /* selector 7 without the write enable (bit 15) picks the shadow to read (bits 14:12) */
++        if ((v & 7) == 7 && !(v & 0x8000)) {
++            s->auxctl_read = (v >> 12) & 7;
++        } else {
++            s->auxctl[v & 7] = v & ((v & 7) == 7 ? 0x7ff8 : 0xfff8);
++        }
++        return;
++    case MII_SHADOW:
++        if (v & 0x8000) {
++            s->shadow[(v >> 10) & 0x1f] = v & 0x3ff;
++        } else {
++            s->shadow_read = (v >> 10) & 0x1f;
++        }
++        return;
++    default:
++        s->phy[r] = v;
++    }
++}
++
++static void genet_mdio(Bcm2711GenetState *s, uint32_t cmd)
++{
++    unsigned pmd = (cmd >> 21) & 0x1f, r = (cmd >> 16) & 0x1f;
++
++    cmd &= ~(MDIO_START_BUSY | MDIO_READ_FAIL);
++    if ((cmd & MDIO_RD) == MDIO_RD) {
++        if (pmd == s->phy_addr) {
++            cmd = (cmd & ~0xffffu) | phy_read(s, r);
++        } else {
++            cmd |= MDIO_READ_FAIL | 0xffff;
++        }
++    } else if (cmd & MDIO_WR) {
++        if (pmd == s->phy_addr) {
++            phy_write(s, r, cmd & 0xffff);
++        }
++    }
++    set_reg(s, UMAC_MDIO_CMD, cmd);
++    genet_raise(s, IRQ_MDIO_DONE);
++}
++
++/* ---- DMA rings ---- */
++
++static unsigned ring_first(Bcm2711GenetState *s, hwaddr ring)
++{
++    return (reg(s, ring + DMA_START_ADDR) / 3) % NDESC;
++}
++
++static unsigned ring_last(Bcm2711GenetState *s, hwaddr ring)
++{
++    unsigned last = reg(s, ring + DMA_END_ADDR) / 3;
++
++    return last < NDESC ? last : NDESC - 1;
++}
++
++static unsigned ring_next(Bcm2711GenetState *s, hwaddr ring, unsigned p)
++{
++    return p >= ring_last(s, ring) ? ring_first(s, ring) : p + 1;
++}
++
++static unsigned ring_count(Bcm2711GenetState *s, hwaddr ring)
++{
++    unsigned first = ring_first(s, ring), last = ring_last(s, ring);
++
++    return last >= first ? last - first + 1 : 0;
++}
++
++static bool dma_on(Bcm2711GenetState *s, hwaddr base)
++{
++    uint32_t ctrl = reg(s, DMA_REGS(base) + DMA_CTRL);
++
++    return (ctrl & DMA_EN) && (ctrl & DMA_RING_EN(DEFAULT_Q)) &&
++           (reg(s, DMA_REGS(base) + DMA_RING_CFG) & (1u << DEFAULT_Q));
++}
++
++static hwaddr desc_addr(Bcm2711GenetState *s, hwaddr base, unsigned d)
++{
++    hwaddr at = base + d * DESC_SIZE;
++
++    return ((hwaddr)(reg(s, at + 8) & 0xff) << 32) | reg(s, at + 4);
++}
++
++static void genet_tx(Bcm2711GenetState *s)
++{
++    uint32_t prod, cons;
++    bool sent = false;
++
++    if (!dma_on(s, TDMA_BASE) || !(reg(s, UMAC_CMD) & CMD_TX_EN)) {
++        return;
++    }
++    prod = reg(s, TX_RING + TDMA_PROD_INDEX) & 0xffff;
++    cons = reg(s, TX_RING + TDMA_CONS_INDEX);
++    while ((cons & 0xffff) != prod) {
++        unsigned d = s->tx_ptr;
++        uint32_t ls = reg(s, TDMA_BASE + d * DESC_SIZE);
++        unsigned len = (ls >> DESC_LEN_SHIFT) & DESC_LEN_MASK;
++
++        if (ls & DESC_SOP) {
++            s->tx_len = 0;
++        }
++        if (s->tx_len + len <= MAX_FRAME) {
++            dma_memory_read(&address_space_memory, desc_addr(s, TDMA_BASE, d), s->tx_frame + s->tx_len, len,
++                            MEMTXATTRS_UNSPECIFIED);
++            s->tx_len += len;
++        }
++        if (ls & DESC_EOP) {
++            if (reg(s, UMAC_CMD) & CMD_LCL_LOOP_EN) {
++                qemu_receive_packet(qemu_get_queue(s->nic), s->tx_frame, s->tx_len);
++            } else {
++                qemu_send_packet(qemu_get_queue(s->nic), s->tx_frame, s->tx_len);
++            }
++            s->tx_len = 0;
++        }
++        s->tx_ptr = ring_next(s, TX_RING, d);
++        cons = (cons & 0xffff0000u) | ((cons + 1) & 0xffff);
++        sent = true;
++    }
++    set_reg(s, TX_RING + TDMA_CONS_INDEX, cons);
++    if (sent) {
++        genet_raise(s, IRQ_TXDMA_DONE);
++    }
++}
++
++static bool rx_on(Bcm2711GenetState *s)
++{
++    return (reg(s, UMAC_CMD) & CMD_RX_EN) && dma_on(s, RDMA_BASE);
++}
++
++static unsigned rx_free(Bcm2711GenetState *s)
++{
++    unsigned used = (reg(s, RX_RING + RDMA_PROD_INDEX) - reg(s, RX_RING + RDMA_CONS_INDEX)) & 0xffff;
++    unsigned n = ring_count(s, RX_RING);
++
++    return used < n ? n - used : 0;
++}
++
++static bool genet_can_receive(NetClientState *nc)
++{
++    Bcm2711GenetState *s = qemu_get_nic_opaque(nc);
++
++    /* stopped: frames are dropped, as on the wire; running with no buffer: QEMU holds them */
++    return !rx_on(s) || rx_free(s) > 0;
++}
++
++static bool mdf_match(Bcm2711GenetState *s, const uint8_t *da)
++{
++    uint32_t ctrl = reg(s, UMAC_MDF_CTRL);
++
++    for (int i = 0; i < MDF_FILTERS; i++) {
++        if (ctrl & (1u << (MDF_FILTERS - 1 - i))) {
++            uint32_t hi = reg(s, UMAC_MDF_ADDR + i * 8), lo = reg(s, UMAC_MDF_ADDR + i * 8 + 4);
++            uint8_t a[6] = { hi >> 8, hi, lo >> 24, lo >> 16, lo >> 8, lo };
++
++            if (!memcmp(a, da, 6)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static bool genet_accept(Bcm2711GenetState *s, const uint8_t *da)
++{
++    uint32_t m0 = reg(s, UMAC_MAC0), m1 = reg(s, UMAC_MAC1);
++    uint8_t mine[6] = { m0 >> 24, m0 >> 16, m0 >> 8, m0, m1 >> 8, m1 };
++
++    if (reg(s, UMAC_CMD) & CMD_PROMISC) {
++        return true;
++    }
++    if (reg(s, UMAC_MDF_CTRL)) {
++        return mdf_match(s, da);
++    }
++    return !memcmp(da, mine, 6) || (da[0] & 1);
++}
++
++static ssize_t genet_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    Bcm2711GenetState *s = qemu_get_nic_opaque(nc);
++    uint8_t frame[MAX_FRAME + 64 + 2 + 4];
++    uint32_t rbuf = reg(s, RBUF_CTRL), ls, prod;
++    unsigned at = 0, len = size, bufsize = reg(s, RX_RING + DMA_RING_BUF_SIZE) & 0xffff;
++    static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++    unsigned d;
++
++    if (!rx_on(s) || size < 14 || size > MAX_FRAME || !genet_accept(s, buf)) {
++        return size;
++    }
++    if (rx_free(s) == 0) {
++        return 0;
++    }
++    if (rbuf & RBUF_64B_EN) {
++        memset(frame, 0, 64);
++        at = 64;
++    }
++    if (rbuf & RBUF_ALIGN_2B) {
++        frame[at++] = 0;
++        frame[at++] = 0;
++    }
++    memcpy(frame + at, buf, size);
++    if (len < 60) {                         /* the wire's minimum, before the FCS */
++        memset(frame + at + len, 0, 60 - len);
++        len = 60;
++    }
++    if (reg(s, UMAC_CMD) & CMD_CRC_FWD) {
++        uint32_t fcs = crc32(0, frame + at, len);
++
++        stl_le_p(frame + at + len, fcs);
++        len += 4;
++    }
++    len += at;
++    if (len > bufsize || len > DESC_LEN_MASK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "bcm2711-genet: %u-byte frame, %u-byte buffers\n", len, bufsize);
++        return size;
++    }
++    ls = (len << DESC_LEN_SHIFT) | DESC_SOP | DESC_EOP;
++    if (!memcmp(buf, bcast, 6)) {
++        ls |= DESC_RX_BRDCAST;
++    } else if (buf[0] & 1) {
++        ls |= DESC_RX_MULT;
++    }
++    if (rbuf & RBUF_64B_EN) {
++        stl_le_p(frame, ls);
++    }
++    d = s->rx_ptr;
++    dma_memory_write(&address_space_memory, desc_addr(s, RDMA_BASE, d), frame, len, MEMTXATTRS_UNSPECIFIED);
++    set_reg(s, RDMA_BASE + d * DESC_SIZE, ls);
++    s->rx_ptr = ring_next(s, RX_RING, d);
++    prod = reg(s, RX_RING + RDMA_PROD_INDEX);
++    set_reg(s, RX_RING + RDMA_PROD_INDEX, (prod & 0xffff0000u) | ((prod + 1) & 0xffff));
++    genet_raise(s, IRQ_RXDMA_DONE);
++    return size;
++}
++
++static void genet_set_link(NetClientState *nc)
++{
++    Bcm2711GenetState *s = qemu_get_nic_opaque(nc);
++
++    genet_raise(s, nc->link_down ? IRQ_LINK_DOWN : IRQ_LINK_UP);
++}
++
++static void genet_umac_reset(Bcm2711GenetState *s)
++{
++    s->tx_len = 0;
++}
++
++/* ---- registers ---- */
++
++static uint64_t genet_read(void *opaque, hwaddr off, unsigned size)
++{
++    Bcm2711GenetState *s = opaque;
++
++    switch (off) {
++    case SYS_REV_CTRL:
++        return 0x06000000;                  /* GENET v5 reads as major 6 */
++    case INTRL2_0 + INTRL2_CPU_SET:
++    case INTRL2_0 + INTRL2_CPU_CLEAR:
++    case INTRL2_0 + INTRL2_CPU_MASK_SET:
++    case INTRL2_0 + INTRL2_CPU_MASK_CLEAR:
++    case INTRL2_1 + INTRL2_CPU_SET:
++    case INTRL2_1 + INTRL2_CPU_CLEAR:
++    case INTRL2_1 + INTRL2_CPU_MASK_SET:
++    case INTRL2_1 + INTRL2_CPU_MASK_CLEAR:
++        return 0;
++    case DMA_REGS(RDMA_BASE) + DMA_STATUS:
++    case DMA_REGS(TDMA_BASE) + DMA_STATUS: {
++        hwaddr base = off < TDMA_BASE ? RDMA_BASE : TDMA_BASE;
++
++        return (reg(s, DMA_REGS(base) + DMA_CTRL) & DMA_EN) ? 0 : DMA_DISABLED;
++    }
++    default:
++        return reg(s, off & ~3);
++    }
++}
++
++static void genet_write(void *opaque, hwaddr off, uint64_t v64, unsigned size)
++{
++    Bcm2711GenetState *s = opaque;
++    uint32_t v = v64;
++
++    switch (off) {
++    case SYS_REV_CTRL:
++        return;
++    case INTRL2_0 + INTRL2_CPU_SET:
++    case INTRL2_1 + INTRL2_CPU_SET:
++        s->regs[(off - INTRL2_CPU_SET + INTRL2_CPU_STAT) / 4] |= v;
++        genet_update_irq(s);
++        return;
++    case INTRL2_0 + INTRL2_CPU_CLEAR:
++    case INTRL2_1 + INTRL2_CPU_CLEAR:
++        s->regs[(off - INTRL2_CPU_CLEAR + INTRL2_CPU_STAT) / 4] &= ~v;
++        genet_update_irq(s);
++        return;
++    case INTRL2_0 + INTRL2_CPU_MASK_SET:
++    case INTRL2_1 + INTRL2_CPU_MASK_SET:
++        s->regs[(off - INTRL2_CPU_MASK_SET + INTRL2_CPU_MASK_STATUS) / 4] |= v;
++        genet_update_irq(s);
++        return;
++    case INTRL2_0 + INTRL2_CPU_MASK_CLEAR:
++    case INTRL2_1 + INTRL2_CPU_MASK_CLEAR:
++        s->regs[(off - INTRL2_CPU_MASK_CLEAR + INTRL2_CPU_MASK_STATUS) / 4] &= ~v;
++        genet_update_irq(s);
++        return;
++    case INTRL2_0 + INTRL2_CPU_STAT:
++    case INTRL2_0 + INTRL2_CPU_MASK_STATUS:
++    case INTRL2_1 + INTRL2_CPU_STAT:
++    case INTRL2_1 + INTRL2_CPU_MASK_STATUS:
++    case DMA_REGS(RDMA_BASE) + DMA_STATUS:
++    case DMA_REGS(TDMA_BASE) + DMA_STATUS:
++        return;
++    case UMAC_CMD:
++        if (v & CMD_SW_RESET) {
++            genet_umac_reset(s);
++        }
++        set_reg(s, off, v & ~CMD_SW_RESET);
++        genet_tx(s);
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        return;
++    case UMAC_MDIO_CMD:
++        set_reg(s, off, v);
++        if (v & MDIO_START_BUSY) {
++            genet_mdio(s, v);
++        }
++        return;
++    case RX_RING + RDMA_WRITE_PTR:
++        set_reg(s, off, v);
++        s->rx_ptr = (v / 3) % NDESC;
++        return;
++    case RX_RING + RDMA_CONS_INDEX:
++        set_reg(s, off, v);
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        return;
++    case TX_RING + TDMA_READ_PTR:
++        set_reg(s, off, v);
++        s->tx_ptr = (v / 3) % NDESC;
++        return;
++    case TX_RING + TDMA_PROD_INDEX:
++        set_reg(s, off, v);
++        genet_tx(s);
++        return;
++    case DMA_REGS(TDMA_BASE) + DMA_CTRL:
++    case DMA_REGS(TDMA_BASE) + DMA_RING_CFG:
++        set_reg(s, off, v);
++        genet_tx(s);
++        return;
++    case DMA_REGS(RDMA_BASE) + DMA_CTRL:
++    case DMA_REGS(RDMA_BASE) + DMA_RING_CFG:
++        set_reg(s, off, v);
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        return;
++    default:
++        set_reg(s, off & ~3, v);
++    }
++}
++
++static const MemoryRegionOps genet_ops = {
++    .read = genet_read,
++    .write = genet_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static NetClientInfo genet_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = genet_can_receive,
++    .receive = genet_receive,
++    .link_status_changed = genet_set_link,
++};
++
++static void genet_reset(DeviceState *dev)
++{
++    Bcm2711GenetState *s = BCM2711_GENET(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    set_reg(s, INTRL2_0 + INTRL2_CPU_MASK_STATUS, ~0u);
++    set_reg(s, INTRL2_1 + INTRL2_CPU_MASK_STATUS, ~0u);
++    set_reg(s, EXT_RGMII_OOB_CTRL, 1u << 5);       /* OOB_DISABLE */
++    s->rx_ptr = s->tx_ptr = 0;
++    s->tx_len = 0;
++    s->auxctl_read = s->shadow_read = 0;
++    phy_reset(s);
++    genet_update_irq(s);
++}
++
++static void genet_init(Object *obj)
++{
++    Bcm2711GenetState *s = BCM2711_GENET(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &genet_ops, s, TYPE_BCM2711_GENET, GENET_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq[0]);
++    sysbus_init_irq(sbd, &s->irq[1]);
++}
++
++static void genet_realize(DeviceState *dev, Error **errp)
++{
++    Bcm2711GenetState *s = BCM2711_GENET(dev);
++
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&genet_net_info, &s->conf, object_get_typename(OBJECT(dev)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static const Property genet_properties[] = {
++    DEFINE_NIC_PROPERTIES(Bcm2711GenetState, conf),
++    DEFINE_PROP_UINT8("phy-addr", Bcm2711GenetState, phy_addr, 1),
++};
++
++static void genet_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = genet_realize;
++    device_class_set_legacy_reset(dc, genet_reset);
++    device_class_set_props(dc, genet_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    dc->desc = "BCM2711 GENET v5 Ethernet MAC with a BCM54213PE PHY";
++}
++
++static const TypeInfo genet_info = {
++    .name = TYPE_BCM2711_GENET,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Bcm2711GenetState),
++    .instance_init = genet_init,
++    .class_init = genet_class_init,
++};
++
++static void genet_register_types(void)
++{
++    type_register_static(&genet_info);
++}
++
++type_init(genet_register_types)

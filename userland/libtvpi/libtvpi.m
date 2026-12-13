@@ -1102,11 +1102,14 @@ libtvpi_init(void)
  * configd: tell SystemConfiguration about en0.
  *
  * Under QEMU the kernel's virtio-net driver (bsd/dev/arm/tvpi_vnet.c) attaches en0 and gives it QEMU user
- * networking's address, 10.0.2.15/24 with a default route through 10.0.2.2. configd never learns of it: its
+ * networking's address, 10.0.2.15/24 with a default route through 10.0.2.2. On a Pi (and on QEMU's GENET model)
+ * the Ethernet driver (bsd/dev/arm/bcm_genet.c) gets en0's address by DHCP from inside the kernel and publishes
+ * the lease, router and DNS server included, as sysctl net.tvpi_lease. configd never learns of either: its
  * interface namer knows interfaces from IOKit's IONetworkInterface objects, which this kernel does not have, so
  * IPConfiguration never manages en0, IPMonitor never makes it the primary service, and mDNSResponder has no DNS
  * server. So, inside configd, a service for en0 is written into the dynamic store as IPConfiguration would write
- * it -- its address, router and DNS server (QEMU's, 10.0.2.3) -- and IPMonitor does the rest.
+ * it -- its address, router and DNS server (the lease's, or else QEMU's, 10.0.2.2 and 10.0.2.3) -- and IPMonitor
+ * does the rest.
  */
 #include <ifaddrs.h>
 #include <arpa/inet.h>
@@ -1152,14 +1155,25 @@ configd_publish_en0(int tries_left)
 		}
 		return;
 	}
-	/* QEMU user networking: the router is .2 and the DNS server .3 of the guest's /24 */
-	struct in_addr a;
-	inet_pton(AF_INET, addr, &a);
-	uint32_t net = ntohl(a.s_addr) & 0xffffff00u;
-	struct in_addr r = { htonl(net | 2) }, d = { htonl(net | 3) };
+	/* the kernel's DHCP lease for this address: "en0 <address> <mask> <router> <dns>" */
+	char lease[128] = "", l_if[16], l_addr[INET_ADDRSTRLEN], l_mask[INET_ADDRSTRLEN];
 	char router[INET_ADDRSTRLEN], dns[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &r, router, sizeof(router));
-	inet_ntop(AF_INET, &d, dns, sizeof(dns));
+	size_t lease_len = sizeof(lease) - 1;
+	bool from_lease = sysctlbyname("net.tvpi_lease", lease, &lease_len, NULL, 0) == 0 &&
+	    sscanf(lease, "%15s %15s %15s %15s %15s", l_if, l_addr, l_mask, router, dns) == 5 &&
+	    strcmp(l_if, "en0") == 0 && strcmp(l_addr, addr) == 0 && strcmp(router, "0.0.0.0") != 0;
+	if (from_lease && strcmp(dns, "0.0.0.0") == 0) {
+		strlcpy(dns, router, sizeof(dns));
+	}
+	if (!from_lease) {
+		/* QEMU user networking: the router is .2 and the DNS server .3 of the guest's /24 */
+		struct in_addr a;
+		inet_pton(AF_INET, addr, &a);
+		uint32_t net = ntohl(a.s_addr) & 0xffffff00u;
+		struct in_addr r = { htonl(net | 2) }, d = { htonl(net | 3) };
+		inet_ntop(AF_INET, &r, router, sizeof(router));
+		inet_ntop(AF_INET, &d, dns, sizeof(dns));
+	}
 
 	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_NOW);
 	tvpi_SCDynamicStoreCreate = sc ? dlsym(sc, "SCDynamicStoreCreate") : NULL;
@@ -1188,8 +1202,8 @@ configd_publish_en0(int tries_left)
 		@"State:/Network/Interface/en0/Link": @{ @"Active": @YES },
 	};
 	Boolean ok = tvpi_SCDynamicStoreSetMultiple(store, (__bridge CFDictionaryRef)keys, NULL, NULL);
-	fprintf(stderr, "libtvpi: configd: en0 %s/%s, router %s, DNS %s: %s\n", addr, mask, router, dns,
-	    ok ? "published" : "refused");
+	fprintf(stderr, "libtvpi: configd: en0 %s/%s, router %s, DNS %s (%s): %s\n", addr, mask, router, dns,
+	    from_lease ? "DHCP lease" : "QEMU's", ok ? "published" : "refused");
 	CFRelease(store);
 }
 

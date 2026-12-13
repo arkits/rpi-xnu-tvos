@@ -21,13 +21,24 @@
  *   IFETCH_NOPOU  instruction fetch of a line not cleaned to PoU
  *   UNCACHED_OVER uncached store to a dirty line (a later eviction undoes it)
  *   IVAC_DROP     DC IVAC on a dirty line
+ * With genet=<pa> (the Pi 4's GENET Ethernet, 0xfd580000), the DMA buffers of its
+ * default rings (ring 16) are checked too, from the driver's stores to the
+ * descriptor and index registers; GENET's DMA does not snoop the A72's caches:
+ *   DMA_TX_DIRTY  a transmit buffer handed to GENET (TDMA_PROD_INDEX) with
+ *                 lines not cleaned to PoC: GENET sends what RAM had
+ *   DMA_RX_DIRTY  a receive buffer handed to GENET (its descriptor, or
+ *                 RDMA_CONS_INDEX) with dirty lines: an eviction later
+ *                 overwrites what GENET wrote
+ *   DMA_RX_STALE  a cached load from a receive buffer handed to GENET with
+ *                 no DC CIVAC/IVAC of the line since: it may read old data
  * The model has no evictions, so it is conservative: a report means the code
  * relies on luck (an eviction) on real hardware. Stores through Device
  * mappings of RAM (e.g. ml_io_map) are not visible to the plugin and show up
  * as false positives; triage those by the writer PC.
  *
  * Args: log=<file> (default stderr), max=<unique reports, default 400>,
- *       nc=<pa>+<len> (repeatable): RAM the guest maps Device/Non-cacheable
+ *       nc=<pa>+<len> (repeatable): RAM the guest maps Device/Non-cacheable,
+ *       genet=<pa>: check GENET's DMA buffers (above)
  */
 #include <glib.h>
 #include <inttypes.h>
@@ -78,12 +89,14 @@ static FILE *out;
 static GMutex lock;
 static GHashTable *seen;
 static unsigned max_reports = 400, nreports;
-static uint64_t counts[5];
+#define NKINDS 8
+static uint64_t counts[NKINDS];
 static const char *kname[] = {"STALE_READ", "STALE_FETCH", "IFETCH_NOPOU",
-                              "UNCACHED_OVER", "IVAC_DROP"};
+                              "UNCACHED_OVER", "IVAC_DROP", "DMA_TX_DIRTY",
+                              "DMA_RX_DIRTY", "DMA_RX_STALE"};
 
 typedef struct { int op, rt; uint64_t pc; } dc_t;
-enum { DC_NONE, DC_CLEAN, DC_CLEAN_POU, DC_INVAL, DC_ZVA, DC_SW_CLEAN, DC_SW_INVAL };
+enum { DC_NONE, DC_CLEAN, DC_CLEAN_POU, DC_INVAL, DC_ZVA, DC_SW_CLEAN, DC_SW_INVAL, DC_CLEAN_INVAL };
 
 static uint64_t rreg(vcpu_t *v, struct qemu_plugin_register *r)
 {
@@ -163,10 +176,103 @@ static void tb_exec(unsigned cpu, void *ud)
     v->icached = sctlr & (1 << 12);
 }
 
+/* GENET (genet=<pa>): the default rings' descriptors as the driver writes them. */
+#define G_RDMA 0x2000
+#define G_TDMA 0x4000
+#define G_DESC 12
+#define G_NDESC 256
+#define G_RING(base) ((base) + G_NDESC * G_DESC + 16 * 0x40)
+static uint64_t genet_pa;
+static GMutex glock;
+static struct { uint64_t addr; uint32_t ls; bool pending; } gtx[G_NDESC];
+static uint64_t grx[G_NDESC];
+static unsigned g_rx_ptr, g_rx_first, g_rx_last = G_NDESC - 1, g_rx_bufsize = 2048;
+static uint32_t g_rx_cons;
+static bool g_rx_cons_set;
+static uint8_t *dmaown;    /* lines of receive buffers GENET owns, not invalidated since */
+
+static void genet_check_dirty(int kind, unsigned cpu, uint64_t pc, uint64_t pa, unsigned len)
+{
+    for (uint64_t l = pa >> LINE_SHIFT; len && l <= (pa + len - 1) >> LINE_SHIFT && l < NLINES; l++) {
+        if (eff_poc(l) & wmask(l, pa, len)) {
+            report(kind, cpu, pc, pa, pa);
+        }
+        if (kind == 6) {
+            dmaown[l] = 1;
+        }
+    }
+}
+
+static void genet_rx_handoff(unsigned d, unsigned cpu, uint64_t pc)
+{
+    if (grx[d]) {
+        genet_check_dirty(6, cpu, pc, grx[d], g_rx_bufsize);
+    }
+}
+
+static void genet_store(unsigned cpu, uint64_t pc, uint64_t off, uint32_t v)
+{
+    if (off >= G_TDMA && off < G_TDMA + G_NDESC * G_DESC) {
+        unsigned d = (off - G_TDMA) / G_DESC, w = (off - G_TDMA) % G_DESC;
+        if (w == 4) {
+            gtx[d].addr = (gtx[d].addr & ~0xffffffffULL) | v;
+        } else if (w == 8) {
+            gtx[d].addr = (gtx[d].addr & 0xffffffffULL) | ((uint64_t)(v & 0xff) << 32);
+        } else {
+            gtx[d].ls = v;
+            gtx[d].pending = true;
+        }
+    } else if (off == G_RING(G_TDMA) + 0x0c) {                /* TDMA_PROD_INDEX */
+        for (unsigned d = 0; d < G_NDESC; d++) {
+            if (gtx[d].pending) {
+                gtx[d].pending = false;
+                genet_check_dirty(5, cpu, pc, gtx[d].addr, (gtx[d].ls >> 16) & 0xfff);
+            }
+        }
+    } else if (off >= G_RDMA && off < G_RDMA + G_NDESC * G_DESC) {
+        unsigned d = (off - G_RDMA) / G_DESC, w = (off - G_RDMA) % G_DESC;
+        if (w == 4) {
+            grx[d] = (grx[d] & ~0xffffffffULL) | v;
+        } else if (w == 8) {
+            grx[d] = (grx[d] & 0xffffffffULL) | ((uint64_t)(v & 0xff) << 32);
+        } else {
+            genet_rx_handoff(d, cpu, pc);                   /* a descriptor (re)armed */
+        }
+    } else if (off == G_RING(G_RDMA) + 0x00) {                /* RDMA_WRITE_PTR */
+        g_rx_ptr = (v / 3) % G_NDESC;
+    } else if (off == G_RING(G_RDMA) + 0x10) {                /* DMA_RING_BUF_SIZE */
+        g_rx_bufsize = (v & 0xffff) ? (v & 0xffff) : 2048;
+    } else if (off == G_RING(G_RDMA) + 0x14) {                /* DMA_START_ADDR */
+        g_rx_first = (v / 3) % G_NDESC;
+    } else if (off == G_RING(G_RDMA) + 0x1c) {                /* DMA_END_ADDR */
+        g_rx_last = (v / 3) % G_NDESC;
+    } else if (off == G_RING(G_RDMA) + 0x0c) {                /* RDMA_CONS_INDEX: buffers back */
+        if (g_rx_cons_set) {
+            unsigned n = (v - g_rx_cons) & 0xffff;
+            for (unsigned k = 0; k < n && k < G_NDESC; k++) {
+                genet_rx_handoff(g_rx_ptr, cpu, pc);
+                g_rx_ptr = g_rx_ptr >= g_rx_last ? g_rx_first : g_rx_ptr + 1;
+            }
+        }
+        g_rx_cons = v;
+        g_rx_cons_set = true;
+    }
+}
+
 static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *ud)
 {
     struct qemu_plugin_hwaddr *hw = qemu_plugin_get_hwaddr(info, va);
-    if (!hw || qemu_plugin_hwaddr_is_io(hw)) {
+    if (!hw) {
+        return;
+    }
+    if (qemu_plugin_hwaddr_is_io(hw)) {
+        uint64_t io = qemu_plugin_hwaddr_phys_addr(hw);
+        if (genet_pa && io >= genet_pa && io < genet_pa + 0x10000 && qemu_plugin_mem_is_store(info) &&
+            qemu_plugin_mem_size_shift(info) == 2) {
+            g_mutex_lock(&glock);
+            genet_store(cpu, (uintptr_t)ud, io - genet_pa, qemu_plugin_mem_get_value(info).data.u32);
+            g_mutex_unlock(&glock);
+        }
         return;
     }
     uint64_t pa = qemu_plugin_hwaddr_phys_addr(hw);
@@ -184,6 +290,9 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *
     bool store = qemu_plugin_mem_is_store(info);
     for (uint64_t l = pa >> LINE_SHIFT; l <= (pa + size - 1) >> LINE_SHIFT; l++) {
         uint8_t m = wmask(l, pa, size);
+        if (genet_pa && dmaown[l] && v->dcached && !store) {
+            report(7, cpu, pc, va, pa);
+        }
         if (v->dcached) {
             bool nc = false;
             for (int k = 0; k < nnc; k++) {
@@ -262,11 +371,15 @@ static void dc_cb(unsigned cpu, void *ud)
         return;
     }
     uint64_t l = pa >> LINE_SHIFT;
-    if (op == DC_CLEAN || op == DC_CLEAN_POU) {
+    if (op == DC_CLEAN || op == DC_CLEAN_POU || op == DC_CLEAN_INVAL) {
         cpc[l] = pc;
+    }
+    if ((op == DC_CLEAN_INVAL || op == DC_INVAL) && dmaown) {
+        dmaown[l] = 0;
     }
     switch (op) {
     case DC_CLEAN:
+    case DC_CLEAN_INVAL:
         pm[l] = um[l] = 0;
         break;
     case DC_CLEAN_POU:
@@ -301,7 +414,8 @@ static int decode_dc(uint32_t i, int *rt)
     *rt = i & 0x1f;
     if (op1 == 3 && op2 == 1) {
         switch (crm) {
-        case 10: case 14: case 12: case 13: return DC_CLEAN;  /* CVAC CIVAC CVAP CVADP */
+        case 14: return DC_CLEAN_INVAL;                       /* CIVAC */
+        case 10: case 12: case 13: return DC_CLEAN;           /* CVAC CVAP CVADP */
         case 11: return DC_CLEAN_POU;                         /* CVAU */
         case 4:  return DC_ZVA;
         }
@@ -425,13 +539,13 @@ static void vcpu_init(unsigned cpu, void *ud)
 static void at_exit(void *ud)
 {
     fprintf(out, "cachecheck summary:");
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < NKINDS; k++) {
         fprintf(out, " %s=%" PRIu64, kname[k], counts[k]);
     }
     fprintf(out, " (unique reports %u)\n", nreports);
-    fprintf(out, "dc ops: clean-poc=%" PRIu64 " clean-pou=%" PRIu64 " inval=%" PRIu64
+    fprintf(out, "dc ops: clean-poc=%" PRIu64 " clean+inval-poc=%" PRIu64 " clean-pou=%" PRIu64 " inval=%" PRIu64
             " zva=%" PRIu64 " sw-clean=%" PRIu64 " sw-inval=%" PRIu64 "\n",
-            dcount[DC_CLEAN], dcount[DC_CLEAN_POU], dcount[DC_INVAL],
+            dcount[DC_CLEAN], dcount[DC_CLEAN_INVAL], dcount[DC_CLEAN_POU], dcount[DC_INVAL],
             dcount[DC_ZVA], dcount[DC_SW_CLEAN], dcount[DC_SW_INVAL]);
     fprintf(out, "dc by VA that did not translate: %" PRIu64 "\n", xlate_fail);
     fflush(out);
@@ -457,6 +571,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             nnc++;
         } else if (!strncmp(argv[i], "caller=", 7) && ncaller < 8) {
             caller_pc[ncaller++] = strtoull(argv[i] + 7, NULL, 0);
+        } else if (!strncmp(argv[i], "genet=", 6)) {
+            genet_pa = strtoull(argv[i] + 6, NULL, 0);
         } else if (!strncmp(argv[i], "max=", 4)) {
             max_reports = atoi(argv[i] + 4);
         }
@@ -471,7 +587,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     wlr = calloc(NLINES, sizeof(*wlr));
     wlr2 = calloc(NLINES, sizeof(*wlr2));
     wlr3 = calloc(NLINES, sizeof(*wlr3));
-    if (!pm || !um || !hold || !ep || !wpc || !wva) {
+    dmaown = calloc(NLINES, 1);
+    if (!pm || !um || !hold || !ep || !wpc || !wva || !dmaown) {
         return -1;
     }
     seen = g_hash_table_new(g_direct_hash, g_direct_equal);
