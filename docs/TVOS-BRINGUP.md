@@ -1111,6 +1111,30 @@ A buffer now remembers the task it was last given to (`get_task_uniqueid`), and 
 it. `v3d_zeroreuse=1` zeroes every time, as before. The report says how many were zeroed. In QEMU, 147 buffers taken
 from the pool took 786 us in all, about 5 us each.
 
+**The frame into the display surface by the GPU.** With OpenGL ES, CoreAnimation still draws each frame into a
+surface of its own and then has `IOMFBDisplay::finish_update` copy it into the display's surface (`copy_surface`, the
+call at 0x18ade2d64 in QuartzCore 1195.9). libtvpi answered that copy with the CPU: lock the source, which waited for
+the GPU to finish the frame, then copy 8 MB. In QEMU that was 30% of the window server's GL thread (glprof), with lock
+waits of 7-100 ms a frame. Now:
+
+- libtvpi asks libtvpi-gl first (`tvpi_gl_copy_surface`). If the source is a surface eagl draws into, the GPU blits
+  eagl's texture of the frame straight into a texture that is the display surface's memory, and nothing waits.
+  `glcpucopy=1` brings back the CPU copy. libtvpi's `copy_iosurface:` line every 10 s counts copies and how many
+  went by the GPU.
+- A V3D job that names a surface the display is showing waited in `submit()`, in the window server's thread, up to
+  20 ms. With the GPU copy, that put a wait for the display's flip into every frame. The job thread now does that
+  wait before it starts the job (`shownWait`), and the window server goes on. `v3d_shownsubmit=1` brings back the
+  old place.
+
+In QEMU (`WSGL=force`, 60 moves, `glprof=1`), a copy takes 0.6-0.8 ms of the window server's time instead of 5-28
+ms. The GL thread is idle in `mach_msg` 53% of the time, where it was never idle before. QEMU's V3D draws nothing,
+so only the Pi can show the frame is right.
+
+**Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
+on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
+(`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. It was
+not seen again in later runs and has never been seen on the Pi.
+
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the

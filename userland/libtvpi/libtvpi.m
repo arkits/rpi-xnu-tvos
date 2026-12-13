@@ -133,10 +133,74 @@ replace_virtual(const char *what, uintptr_t slot, uintptr_t expected, void *repl
 #define CA_COPY_IOSURFACE       0x18acd4288UL   /* CA::WindowServer::IOSurface::copy_iosurface(Surface*, ...) */
 #define WS_IOSURFACE_REF        0x70            /* CA::WindowServer::IOSurface::iosurface() reads this field */
 
+static bool boot_arg_set(const char *name);
+static unsigned gpu_copies;
+
+/*
+ * The GPU's copy (libtvpi-gl: tvpi_gl_copy_surface), when the window server draws with OpenGL ES: the frame goes from
+ * the library's texture into the display surface without the processor. NULL: none (no libtvpi-gl, or glcpucopy=1).
+ */
+static bool (*
+gpu_copy(void))(IOSurfaceRef, IOSurfaceRef)
+{
+	static bool (*copy)(IOSurfaceRef, IOSurfaceRef);
+	static int tries;
+
+	if (copy == NULL && tries < 64) {
+		if (tries++ == 0 && boot_arg_set("glcpucopy")) {
+			tries = 64;
+			return NULL;
+		}
+		copy = (bool (*)(IOSurfaceRef, IOSurfaceRef))dlsym(RTLD_DEFAULT, "tvpi_gl_copy_surface");
+	}
+	return copy;
+}
+
 typedef bool (*copy_iosurface_fn)(void *dst, void *src, uint32_t flags, uint32_t arg, void *rect1, void *rect2,
     void *stats, float scale);
 static copy_iosurface_fn orig_copy_iosurface;
 static unsigned copies;
+
+/* (every 10 s: how many copies, what they cost, and who asked: to see whether a frame drawn by the GPU is copied) */
+static void
+copy_stats(uint64_t t0, uint64_t t1, uint64_t t2, void *caller, IOSurfaceRef s, IOSurfaceRef d)
+{
+	static mach_timebase_info_data_t tb;
+	static uint64_t since, n, lockTicks, copyTicks, most;
+	static uintptr_t callers[4];
+	static unsigned callerCounts[4];
+	size_t length;
+	const uintptr_t slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	n++;
+	lockTicks += t1 - t0;
+	copyTicks += t2 - t1;
+	most = t2 - t0 > most ? t2 - t0 : most;
+	for (int i = 0; i < 4; i++) {
+		if (callers[i] == 0 || callers[i] == (uintptr_t)caller) {
+			callers[i] = (uintptr_t)caller;
+			callerCounts[i]++;
+			break;
+		}
+	}
+	if (since == 0) {
+		since = t2;
+	} else if ((t2 - since) * tb.numer / tb.denom >= 10000000000ULL) {
+		fprintf(stderr, "libtvpi: copy_iosurface: %llu copies in %llu s, %llu us each locking, %llu copying, %llu at most; "
+		    "surfaces %u -> %u; asked from 0x%lx (%u), 0x%lx (%u) less the slide; %u of them by the GPU\n", n,
+		    (t2 - since) * tb.numer / tb.denom / 1000000000ULL, lockTicks * tb.numer / tb.denom / 1000 / n,
+		    copyTicks * tb.numer / tb.denom / 1000 / n, most * tb.numer / tb.denom / 1000, IOSurfaceGetID(s), IOSurfaceGetID(d),
+		    callers[0] ? callers[0] - slide : 0, callerCounts[0], callers[1] ? callers[1] - slide : 0, callerCounts[1], gpu_copies);
+		gpu_copies = 0;
+		since = t2;
+		n = lockTicks = copyTicks = most = 0;
+		memset(callers, 0, sizeof(callers));
+		memset(callerCounts, 0, sizeof(callerCounts));
+	}
+}
 
 /*
  * dst->copy_iosurface(src, ...): the frame the software renderer drew (src) into the display's page (dst),
@@ -162,9 +226,17 @@ cpu_copy_iosurface(void *dst, void *src, uint32_t flags, uint32_t arg, void *rec
 	}
 	size_t sw = IOSurfaceGetWidth(s), sh = IOSurfaceGetHeight(s), sbpr = IOSurfaceGetBytesPerRow(s);
 	size_t dw = IOSurfaceGetWidth(d), dh = IOSurfaceGetHeight(d), dbpr = IOSurfaceGetBytesPerRow(d);
+	const uint64_t t0 = mach_absolute_time();
+
+	if (sw == dw && sh == dh && gpu_copy() != NULL && gpu_copy()(s, d)) {
+		gpu_copies++;
+		copy_stats(t0, t0, mach_absolute_time(), __builtin_return_address(0), s, d);
+		return true;
+	}
 
 	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
 	IOSurfaceLock(d, 0, NULL);
+	const uint64_t t1 = mach_absolute_time();
 	const uint8_t *sp = IOSurfaceGetBaseAddress(s);
 	uint8_t *dp = IOSurfaceGetBaseAddress(d);
 	if (sp != NULL && dp != NULL) {
@@ -184,6 +256,7 @@ cpu_copy_iosurface(void *dst, void *src, uint32_t flags, uint32_t arg, void *rec
 	}
 	IOSurfaceUnlock(d, 0, NULL);
 	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	copy_stats(t0, t1, mach_absolute_time(), __builtin_return_address(0), s, d);
 	if (copies++ < 4) {
 		fprintf(stderr, "libtvpi: copy_iosurface: %zux%zu -> %zux%zu by CPU%s\n", sw, sh, dw, dh,
 		    sp && dp ? "" : " (no address: not copied)");

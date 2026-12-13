@@ -4347,3 +4347,113 @@ install(void)
 	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
 }
+
+/*
+ * tvpi: CoreAnimation's window server draws a frame into a surface of its own (a target here, whose frame is in the
+ * library's texture) and then has it copied into the display's surface (IOMFBDisplay::copy_surface, which libtvpi
+ * answers in backboardd). That copy was the processor's: it waited for the GPU to finish the frame, then copied 8 MB.
+ * Here the GPU copies the frame from the library's texture straight into the display surface's memory, and nobody
+ * waits: the display's driver waits for the last GPU job that names a surface before it shows it.
+ * False: not a frame of ours, or not one this can copy; the caller copies it.
+ */
+#define DISPLAY_TEXTURES 4
+static struct display_texture {
+	struct eagl *e;
+	IOSurfaceRef surface;
+	GLuint texture;
+} display_textures[DISPLAY_TEXTURES];
+static unsigned display_next;
+unsigned tvpi_gl_copies, tvpi_gl_copies_refused;
+
+__attribute__((visibility("default"))) bool
+tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
+{
+	struct eagl *e = current;
+	struct image *image = NULL;
+	struct display_texture *d = NULL;
+	GLint read = 0, draw = 0, bound = 0;
+	GLboolean scissor;
+
+	if (e == NULL || from == NULL || to == NULL || !blit_targets || !share_surfaces) {
+		tvpi_gl_copies_refused++;
+		return false;
+	}
+	for (unsigned i = 0; i < e->image_count; i++) {
+		if (e->images[i].surface == from && e->images[i].target && e->images[i].mirror != 0) {
+			image = &e->images[i];
+			break;
+		}
+	}
+	if (image == NULL || IOSurfaceGetWidth(to) != (size_t)image->width || IOSurfaceGetHeight(to) != (size_t)image->height ||
+	    IOSurfaceGetPixelFormat(to) != IOSurfaceGetPixelFormat(from) || IOSurfaceGetBytesPerElement(to) != 4 ||
+	    IOSurfaceGetPlaneCount(to) != 0) {
+		tvpi_gl_copies_refused++;
+		return false;
+	}
+	for (unsigned i = 0; i < DISPLAY_TEXTURES; i++) {
+		if (display_textures[i].e == e && display_textures[i].surface == to) {
+			d = &display_textures[i];
+			break;
+		}
+	}
+	if (d == NULL) {
+		/* a texture that is the display surface's memory (the oldest one of these, made again) */
+		d = &display_textures[display_next++ % DISPLAY_TEXTURES];
+		if (d->surface != NULL) {
+			if (d->e == e) {
+				glDeleteTextures(1, &d->texture);
+			}
+			CFRelease(d->surface);
+			d->surface = NULL;
+		}
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		glGenTextures(1, &d->texture);
+		glBindTexture(GL_TEXTURE_2D, d->texture);
+		if (!hakios_gl_surface_texture(e->gl, IOSurfaceGetID(to))) {
+			glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+			glDeleteTextures(1, &d->texture);
+			d->e = NULL;
+			tvpi_gl_copies_refused++;
+			return false;
+		}
+		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+		d->e = e;
+		d->surface = (IOSurfaceRef)CFRetain(to);
+	}
+	clear_now(e);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->texture, 0);
+	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
+	    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	if (scissor) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	/* out to the kernel now (Mesa may hold a job back), without waiting for the GPU (see frame_end()) */
+	GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (sync != NULL) {
+		(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+		glDeleteSync(sync);
+	} else {
+		glFlush();
+	}
+	/* (its seed changes, for whoever looks; no wait for the GPU) */
+	if (IOSurfaceLock(to, kIOSurfaceLockAvoidSync, NULL) == 0) {
+		IOSurfaceUnlock(to, kIOSurfaceLockAvoidSync, NULL);
+	}
+	tvpi_gl_copies++;
+	return true;
+}
