@@ -1130,6 +1130,19 @@ In QEMU (`WSGL=force`, 60 moves, `glprof=1`), a copy takes 0.6-0.8 ms of the win
 ms. The GL thread is idle in `mach_msg` 53% of the time, where it was never idle before. QEMU's V3D draws nothing,
 so only the Pi can show the frame is right.
 
+**Not held for the display any more.** On the Pi (13 Dec), scrolling the Home screen ran at 4-11 frames a second with
+the V3D a fifth busy and the GL thread 79% idle: swaps waited 95 ms (172 at most) for their GPU work, and 106 jobs in
+19 s "waited for the display". Logged one by one in QEMU, every one of them was a display copy into the display
+surface still on the screen: CoreAnimation reuses it before the flip to the other one has been taken. `shownWait`
+held such a job until the surface left the screen, and as the V3D does its jobs in order, every job behind it (the
+next frames' drawing) waited too. The CPU's copy before never waited for this. Now `shownWait` only counts them
+(`v3d: surfaces: ... N jobs named one on the screen`); `v3d_shownwait=1` waits as before. At worst, part of a frame
+shows one refresh early. QEMU, same run (`WSGL=force`, 60 moves, network on): 10-15 frames a second became 18-28;
+swaps waited 52-82 ms for the GPU, not 250 ms (the timeout).
+
+(Tried first and dropped: raising `shownReading` after the swap's GPU wait instead of before it. It changed nothing:
+the copy that waited wasn't the swap's own.)
+
 **Not done yet: the second GPU copy.** eagl still copies each frame from its texture into CoreAnimation's own
 surface at the frame's end (`target_to_surface`, the "mirror"), and the display copy above comes after that every
 time (`hakios-gl: frames A-B: N frames into the display by the GPU (0 of them before the frame's end)`). If nothing
@@ -1138,8 +1151,10 @@ would have to wait until something asks for the surface. Look at the Pi's V3D ti
 
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
-(`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. It was
-not seen again in later runs and has never been seen on the Pi.
+(`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. A second
+one in QEMU on 13 Dec: `recount.c:585 lhs->rsn_time_mach >= rhs->rsn_time_mach` in `recount_enter_user` (logd_helper),
+again two readings of the counter on the same CPU, the second 0.7 ms before the first. Both only in QEMU (TCG), never
+on the Pi.
 
 ### Testing without a Pi
 

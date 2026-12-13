@@ -38,6 +38,9 @@ LEAN = [
     'com.apple.analyticsd', 'com.apple.audioanalyticsd', 'com.apple.geoanalyticsd', 'com.apple.itunescloudd',
     'com.apple.transparencyd', 'com.apple.swtransparencyd', 'com.apple.telephonyutilities.callservicesd',
     'com.apple.assistantd', 'com.apple.SiriRequestService', 'com.apple.SiriHeadlessService',
+    # iCloud Private Relay and network extensions' proxy: on the Pi, 135-145% for some 40 s once Ethernet has a lease,
+    # while the Home screen scrolled at 4-11 frames a second (few of it the crypto traps: ~1000 a second)
+    'com.apple.networkserviceproxy',
 ]
 
 def main():
