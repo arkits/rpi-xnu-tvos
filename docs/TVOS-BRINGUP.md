@@ -1004,6 +1004,35 @@ texture and its mipmaps, reads 15 pixels back and says what they are (`gltest:` 
 1920x1080, and draws into an IOSurface (6 more pixels, read from the surface's memory). libtvpi starts it once after each boot, from inside configd. `scripts/install-gl.sh` puts Mesa, the test
 and libtvpi into a tvOS root that exists already (a disk image, or the USB stick's volume).
 
+### Where a frame's time went, and what was taken out
+
+`glprof=1` starts a sampling profiler in the window server (`userland/eagl/glprof.c`). Every millisecond it stops the
+thread that last called into GL, walks its frame pointers, and lets it go on. Every 15 seconds it writes `glprof:`
+lines: the share of samples inside GL calls, the functions most often on top (`self`) and anywhere on the stack
+(`total`), and the stacks inside GL seen most. Mesa's functions are named from `/usr/local/lib/libOSMesa.8.syms`, which
+`build-mesa.sh` writes from the unstripped library. `WSGL_MOVES=N scripts/test-wsgl.sh` moves the focus N times, so
+that the profile is of frames while moving.
+
+In QEMU, with the V3D driver, moving the focus, the profile showed:
+
+- **The window server waited for the GPU at every frame's end** (31% of its time): EAGL called `glFinish`, and its lock
+  of the frame's surface waited for the V3D too. The display now waits for a frame's GPU job itself, in its presenter
+  thread, a frame behind the window server (`flipShowSurface`; "frames' GPU jobs waited for" in the `flipping:` lines),
+  and EAGL's locks pass `kIOSurfaceLockAvoidSync`. `glFinishObjectAPPLE` became a flush.
+- **Mesa asked the kernel whether a buffer was idle** before mapping one and before reusing one from its cache, about
+  1,500 times a second (`WAIT_BO`, 50-90 us each on the Pi). The kernel now publishes the count of jobs done in a page
+  that programs map read-only, and returns each job's number from `SUBMIT_CL`/`SUBMIT_TFU`. The libdrm stand-in
+  remembers which job last named each handle and answers without a call when the buffer is idle (`WAIT_BO answered
+  here` in its stats).
+- **Buffers made and freed constantly**: the kernel's pool of freed V3D buffers (above).
+- **The checksum of IOSurfaces drawn by others** (`surface_changed`) now adds up four words side by side.
+
+On the Pi, one more cost was out of sight in QEMU: **the serial console**. A thread that printed waited for the UART
+(87 us a character at 115200), and the window server, the display's presenter and the V3D's thread all print. A
+summary of GL calls (about 900 characters) stopped the window server for 80 ms, five frames. The console ring (16 KB)
+is now drained by a thread call of its own (`osfmk/console/serial_console.c`; `cons_sync=1`: as before), and a writer
+waits only when the ring is full. Before a panic's own lines, what is still in the ring is written out.
+
 ### Testing without a Pi
 
 QEMU has no V3D. `patches/qemu-pi4-v3d.patch` adds a small model: the bridge, `PM_GRAFX`, the ident registers, the

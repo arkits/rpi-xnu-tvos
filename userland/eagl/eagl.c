@@ -165,6 +165,7 @@ static long eagl_missing(void *context, unsigned offset);
 #define EAGL_GEN_DECLARATIONS
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
+#include "glprof.h"         /* tvpi: glprof=1 */
 
 static void
 say(const char *format, ...)
@@ -424,6 +425,10 @@ eagl_enter(struct eagl *e, unsigned offset)
 	slot_calls[offset / 8]++;
 	e->calls++;
 	call_began_us = now_us();
+	if (glprof_on) {
+		glprof_gl_thread();
+		glprof_in_gl = 1;
+	}
 }
 
 static void
@@ -431,6 +436,7 @@ eagl_leave(struct eagl *e, unsigned offset)
 {
 	GLenum error;
 
+	glprof_in_gl = 0;
 	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
 		if (e->errors++ < 60) {
 			say("hakios-gl: %s: error %#x\n", eagl_slot_name(offset), error);
@@ -725,10 +731,32 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
-		memcpy(&word, base + at, 8);
-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-		sum ^= sum >> 29;
+	{
+		/*
+		 * tvpi: four sums side by side, a rotation and an exclusive or for each word, so that the processor adds
+		 * up as fast as it reads (one sum with a multiply after each word waited for the one before)
+		 */
+		uint64_t lane[4] = { sum, sum ^ 1, sum ^ 2, sum ^ 3 };
+		size_t at = 0;
+
+		for (; at + 32 <= size; at += 32) {
+			uint64_t w[4];
+
+			memcpy(w, base + at, 32);
+			for (int i = 0; i < 4; i++) {
+				lane[i] ^= w[i];
+				lane[i] = lane[i] << 7 | lane[i] >> 57;
+			}
+		}
+		for (; at + 8 <= size; at += 8) {
+			memcpy(&word, base + at, 8);
+			lane[0] = (lane[0] ^ word) << 7 | (lane[0] ^ word) >> 57;
+		}
+		sum = lane[0];
+		for (int i = 1; i < 4; i++) {
+			sum = (sum ^ lane[i]) * 0x9e3779b97f4a7c15ull;
+			sum ^= sum >> 29;
+		}
 	}
 	if (sum == image->sum) {
 		return false;
@@ -846,15 +874,19 @@ target_to_surface(struct eagl *e, struct image *image)
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
-			IOSurfaceUnlock(surface, 0, NULL);
+		if (IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, NULL) == 0) {
+			IOSurfaceUnlock(surface, kIOSurfaceLockAvoidSync, NULL);
 		}
 		return;
 	}
 	if (image->shared) {
-		/* whoever looks at the surface's seed is to see that it has changed */
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
-			IOSurfaceUnlock(surface, 0, NULL);
+		/*
+		 * whoever looks at the surface's seed is to see that it has changed. tvpi: without waiting for the GPU
+		 * (kIOSurfaceLockAvoidSync): a lock that waits made the processor wait for every frame the V3D drew before
+		 * it began the next, and the display waits for the frame's job itself (MiniIOSurfaceSyncForDisplay)
+		 */
+		if (IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, NULL) == 0) {
+			IOSurfaceUnlock(surface, kIOSurfaceLockAvoidSync, NULL);
 		}
 		return;
 	}
@@ -3285,8 +3317,17 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	(void)name;
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
-	glFinish();
-	frame_end(e, true);
+	if (wait_for_frames) {
+		glFinish();
+		frame_end(e, true);
+	} else {
+		/*
+		 * tvpi: the work is sent to the GPU, not waited for: whoever reads the object's IOSurface waits for its job (a lock,
+		 * the display), and a texture drawn with later in this context comes after it in the GPU's one queue
+		 */
+		glFlush();
+		frame_end(e, false);
+	}
 	EAGL_LEAVE(e, 0xeb8);
 }
 
@@ -4138,7 +4179,11 @@ my_dealloc(id self, SEL selector)
 static bool
 display_waits(void)
 {
-	return false;
+	/*
+	 * tvpi: this kernel's display waits for a frame's GPU job before it shows the frame (flipShowSurface; a copy of it
+	 * waits too: MiniIOSurfaceSyncForCPU), and so does a lock of the surface: the window server need not wait here
+	 */
+	return true;
 }
 
 __attribute__((constructor)) static void
@@ -4213,6 +4258,10 @@ install(void)
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
+		}
+		if (strstr(arguments, "glprof=1") != NULL && !glprof_on) {
+			glprof_on = 1;
+			glprof_start();
 		}
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;

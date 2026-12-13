@@ -31,6 +31,7 @@ put() {
   if cmp -s "$U/$1" "$R/$2/$1"; then echo "  $2/$1: the same"; else cp -X "$U/$1" "$R/$2/$1"; chmod 755 "$R/$2/$1"; echo "  $2/$1: installed"; fi
 }
 put libOSMesa.8.dylib usr/local/lib
+[ -f "$U/libOSMesa.8.syms" ] && put libOSMesa.8.syms usr/local/lib
 put libtvpi.dylib usr/local/lib
 put libtvpi-gl.dylib usr/local/lib
 put tvpi-gltest usr/local/bin

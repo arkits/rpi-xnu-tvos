@@ -18,6 +18,6 @@ cat "$OBJ/mkeagl.log"
 xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -dynamiclib -Os -Wall -Wextra -Wno-unused-parameter \
   -I"$OBJ" -I"$HERE" -framework CoreFoundation -framework IOSurface -lobjc \
   -install_name /usr/local/lib/libtvpi-gl.dylib -o "$OUT" \
-  "$HERE/eagl.c" "$HERE/gl_osmesa.c" "$HERE/window_server.c" "$MESA"
+  "$HERE/eagl.c" "$HERE/gl_osmesa.c" "$HERE/window_server.c" "$HERE/glprof.c" "$MESA"
 codesign -f -s - "$OUT" 2>/dev/null
 echo "built $OUT"

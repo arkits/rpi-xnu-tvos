@@ -6,6 +6,7 @@
 #                   what this shows is that the jobs of a real frame get through the kernel driver.
 #   WSGL=0          as it was: CoreAnimation's software renderer (for a picture to compare with).
 #   WSGL=force      v3d without the look at what it draws first (which QEMU's model fails).
+#   WSGL_MOVES=N    then N more moves, a key every WSGL_MOVE_S (0.5) seconds: frame rates while moving.
 #   WSGL_SWITCH=1   then the key G on the serial console: backboardd again, without OpenGL ES (switched.png).
 # Results: build/qemu-wsgl/{serial.log,home.png,later.png}
 set -euo pipefail
@@ -43,6 +44,11 @@ fail=0
 wait_for 'HeadBoard.*created surface.*400x240' ${TIMEOUT:-1200} || fail=1
 sleep ${SETTLE:-60}; shot home
 mon 'sendkey right'; sleep ${SETTLE:-60}; shot later
+# WSGL_MOVES=N: then N more moves, Right and Left by turns, one every WSGL_MOVE_S seconds (frame rates while moving)
+for ((i = 0; i < ${WSGL_MOVES:-0}; i++)); do
+  [ $((i % 2)) = 0 ] && mon 'sendkey left' || mon 'sendkey right'
+  sleep ${WSGL_MOVE_S:-0.5}
+done
 if [ -n "${WSGL_SWITCH:-}" ]; then
   # the key G on the serial console: backboardd starts again without OpenGL ES (libtvpi), and the Home screen comes back
   # (the kernel stops telling of each new surface after the first ones: the ports HeadBoard makes for its pictures are counted)

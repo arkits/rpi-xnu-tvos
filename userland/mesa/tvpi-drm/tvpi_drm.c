@@ -23,6 +23,7 @@
 #include <mach/mach_time.h>
 
 #include "xf86drm.h"
+#include "drm-uapi/v3d_drm.h"
 
 /*
  * IOKit has no public framework in the tvOS SDK: its calls are looked up in the device's copy, and declared here
@@ -30,6 +31,7 @@
  */
 typedef mach_port_t io_object_t, io_service_t, io_connect_t;
 #define kIOMapAnywhere          0x00000001
+#define kIOMapReadOnly          0x00001000
 #define kIOReturnNoMemory       ((kern_return_t)0xe00002bd)
 #define kIOReturnBadArgument    ((kern_return_t)0xe00002c2)
 #define kIOReturnUnsupported    ((kern_return_t)0xe00002c7)
@@ -78,6 +80,49 @@ static io_connect_t connection;
 static int connection_fd = -1;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+/*
+ * Whether a buffer is idle, known here without a call. The kernel keeps the count of jobs done in a page this
+ * process maps read-only (client memory of type TVPI_V3D_DONE_PAGE), and gives back a job's number (its low 32 bits)
+ * in SUBMIT_CL's pad and SUBMIT_TFU's v71.pad. last_job[handle] is the latest job that named the buffer, as the
+ * kernel's own record is: only this process's jobs name its handles. A buffer is idle once the count has reached it.
+ * A handle the kernel hands out again is a new buffer, idle there; a number left from the old one is idle here too,
+ * or not yet, which only costs a call. JOB_UNKNOWN: ask the kernel.
+ */
+#define TVPI_V3D_DONE_PAGE      0x40000000U
+#define HANDLES                 65537
+#define JOB_UNKNOWN             UINT64_MAX
+static volatile uint64_t *done_page;
+static uint64_t last_job[HANDLES];
+static uint32_t waits_here;     /* WAIT_BO answered without a call, since the last stats line */
+
+static uint64_t
+done_now(void)
+{
+	return __atomic_load_n(done_page, __ATOMIC_ACQUIRE);
+}
+
+/* the job of a number's low 32 bits: the one within 2^31 of the count of jobs done */
+static uint64_t
+job_of(uint32_t low)
+{
+	const uint64_t done = done_now();
+
+	return done + (uint64_t)(int64_t)(int32_t)(low - (uint32_t)done);
+}
+
+static void
+job_names(uint32_t handle, uint64_t job)
+{
+	if (handle == 0 || handle >= HANDLES) {
+		return;
+	}
+	uint64_t was = __atomic_load_n(&last_job[handle], __ATOMIC_RELAXED);
+	/* (the latest wins, whichever thread tells it first) */
+	while ((was == JOB_UNKNOWN || was < job || job == JOB_UNKNOWN) &&
+	    !__atomic_compare_exchange_n(&last_job[handle], &was, job, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
 int
 drmOpenWithType(const char *name, const char *busid, int type)
 {
@@ -94,7 +139,16 @@ drmOpenWithType(const char *name, const char *busid, int type)
 		service = IOServiceGetMatchingService(0, IOServiceMatching(TVPI_V3D_SERVICE));
 		if (service != 0) {
 			if (IOServiceOpen(service, mach_task_self(), 0, &connection) == 0) {
+				mach_vm_address_t address = 0;
+				mach_vm_size_t mapped = 0;
+
 				connection_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+				/* (a kernel without the page: every wait is a call, as before) */
+				if (getenv("TVPI_DRM_WAIT_CALLS") == NULL &&
+				    IOConnectMapMemory64(connection, TVPI_V3D_DONE_PAGE, mach_task_self(), &address, &mapped,
+				    kIOMapAnywhere | kIOMapReadOnly) == 0 && mapped >= sizeof(uint64_t)) {
+					done_page = (volatile uint64_t *)(uintptr_t)address;
+				}
 			}
 			IOObjectRelease(service);
 		}
@@ -275,6 +329,10 @@ stats_add(unsigned nr, uint64_t began)
 			    (unsigned long long)(stats_us(stats[top].ticks) / stats[top].calls), (unsigned long long)stats_us(stats[top].most));
 			stats[top].calls = 0;
 		}
+		if (waits_here != 0 && n < (int)sizeof(line)) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " WAIT_BO answered here %u", waits_here);
+			waits_here = 0;
+		}
 		line[n < (int)sizeof(line) - 1 ? n : (int)sizeof(line) - 2] = '\n';
 		write(2, line, (size_t)(n < (int)sizeof(line) - 1 ? n + 1 : (int)sizeof(line) - 1));
 		memset(stats, 0, sizeof(stats));
@@ -298,7 +356,51 @@ int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
 	const uint64_t began = stats_wanted() ? mach_absolute_time() : 0;
-	int error = request == DRM_IOCTL_GEM_OPEN ? open_by_name(arg) : call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
+	const unsigned nr = (unsigned)(request & 0xff);
+	uint64_t seen = 0;
+
+	if (nr == (DRM_IOCTL_V3D_WAIT_BO & 0xff) && done_page != NULL) {
+		const struct drm_v3d_wait_bo *wait = arg;
+
+		seen = wait->handle < HANDLES ? __atomic_load_n(&last_job[wait->handle], __ATOMIC_RELAXED) : JOB_UNKNOWN;
+		if (seen != JOB_UNKNOWN && (seen <= done_now() || wait->timeout_ns == 0)) {
+			waits_here++;
+			if (seen <= done_now()) {
+				return 0;
+			}
+			errno = ETIME;
+			return -1;
+		}
+	}
+
+	int error = request == DRM_IOCTL_GEM_OPEN ? open_by_name(arg) : call(nr, arg, IOCPARM_LEN(request));
+
+	if (error == 0 && done_page != NULL) {
+		if (nr == (DRM_IOCTL_V3D_SUBMIT_CL & 0xff)) {
+			const struct drm_v3d_submit_cl *submit = arg;
+			const uint32_t *handles = (const uint32_t *)(uintptr_t)submit->bo_handles;
+			const uint64_t job = job_of(submit->pad);
+
+			for (uint32_t i = 0; i < submit->bo_handle_count; i++) {
+				job_names(handles[i], job);
+			}
+		} else if (nr == (DRM_IOCTL_V3D_SUBMIT_TFU & 0xff)) {
+			const struct drm_v3d_submit_tfu *submit = arg;
+			const uint64_t job = IOCPARM_LEN(request) >= sizeof(*submit) ? job_of(submit->v71.pad) : JOB_UNKNOWN;
+
+			for (unsigned i = 0; i < 4; i++) {
+				job_names(submit->bo_handles[i], job);
+			}
+		} else if (nr == (DRM_IOCTL_V3D_WAIT_BO & 0xff) && seen == JOB_UNKNOWN) {
+			const struct drm_v3d_wait_bo *wait = arg;
+
+			/* (idle now, unless another job named it meanwhile) */
+			if (wait->handle < HANDLES) {
+				(void)__atomic_compare_exchange_n(&last_job[wait->handle], &seen, 0, false, __ATOMIC_RELAXED,
+				    __ATOMIC_RELAXED);
+			}
+		}
+	}
 
 	if (began != 0) {
 		stats_add((unsigned)(request & 0xff), began);

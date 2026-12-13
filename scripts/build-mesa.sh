@@ -62,6 +62,8 @@ ninja -C build-tvos > build-tvos.log 2>&1 || { tail -30 build-tvos.log; exit 1; 
 cp build-tvos/src/gallium/targets/osmesa/libOSMesa.8.dylib "$O/libOSMesa.8.dylib"
 xcrun install_name_tool -id /usr/local/lib/libOSMesa.8.dylib "$O/libOSMesa.8.dylib" 2>/dev/null
 xcrun strip -x "$O/libOSMesa.8.dylib" 2>/dev/null
+# (its functions' names, for the profiler of userland/eagl/glprof.c: "OFFSET NAME", sorted)
+xcrun nm -n --defined-only build-tvos/src/gallium/targets/osmesa/libOSMesa.8.dylib | awk '$2 ~ /^[tT]$/ {sub(/^_/, "", $3); print $1, $3}' > "$O/libOSMesa.8.syms"
 codesign -f -s - "$O/libOSMesa.8.dylib" 2>/dev/null
 xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -Os -Wall -Wextra -I"$S/include" \
   -o "$O/tvpi-gltest" "$U/gltest/gltest.c" "$O/libOSMesa.8.dylib" -framework IOSurface -framework CoreFoundation
