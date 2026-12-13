@@ -27,7 +27,8 @@ for the research, the findings and the phased plan.
 
   - **Input.** Keys typed on the serial port become HID keyboard events in backboardd (kernel
     `/dev/tvpi-keys`, libtvpi): arrows move the focus, Return selects, Escape is Menu, `h` is Home.
-    `scripts/tv-key.sh right select` or `nc -U build/qemu/serial.sock` while QEMU runs. Settings opens and
+    `scripts/tv-key.sh right select` or `nc -U build/qemu/serial.sock` while QEMU runs. On a real Pi 4 a USB
+    keyboard plugged in next to the boot stick works the same way (`scripts/test-usb-keyboard.sh`). Settings opens and
     navigates:
 
     ![tvOS Settings on QEMU raspi4b](docs/tvos-settings.png)

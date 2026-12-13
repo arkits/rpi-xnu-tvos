@@ -544,14 +544,36 @@ Emulated AES costs a trap per instruction, so crypto-heavy work (DRM, TLS) will 
 **The serial console.** A USB-serial adapter (CP2102, 115200 8N1) on the header: adapter GND to pin 6, adapter RX
 (white on the common cable) to pin 8 (GPIO14, the Pi's TX), adapter TX (green) to pin 10 (GPIO15). Leave the red
 5 V wire off when the Pi has its own supply. `tools/serial-log.py` records it with timestamps and survives the
-adapter dropping off USB; `scripts/tv-key.sh` sends keys to it when no QEMU is running. USB keyboards are not
-supported: the USB driver drives only the one storage stick. A yellow lightning bolt at the top right of the screen
+adapter dropping off USB; `scripts/tv-key.sh` sends keys to it when no QEMU is running. A USB keyboard works too (below). A yellow lightning bolt at the top right of the screen
 is the firmware's under-voltage warning: use a 5.1 V, 3 A supply.
+
+**A USB keyboard.** `bsd/dev/arm/bcm_usb_kbd.h` runs a kernel thread next to the stick's driver on the same xHCI.
+Its keys go into the serial-console input path, so they reach tvOS the same way serial keys do (section 15).
+Arrows move the focus, Return selects, Escape or Backspace is Menu, Home or `h` is Home and Space is play.
+Holding an arrow repeats it. The thread:
+
+- polls the USB 2 root ports once a second;
+- configures a hub it finds. All of the Pi 4's USB 2 traffic goes through the VL805's built-in USB 2.0 hub, so a
+  low- or full-speed keyboard there needs the hub's transaction translator. The thread sets the TT fields
+  (hub slot, port, MTT, think time) in the xHCI contexts;
+- addresses a boot-protocol keyboard (class 3/1/1) behind the hub or on a root port, then polls its interrupt endpoint;
+- notices unplug and replug.
+
+Events for the keyboard and the stick share one event ring, so each side hands off events that belong to the other.
+The keyboard can go in any port, beside the stick. Other USB devices are ignored. Mice, gamepads, a hub on a hub
+and USB 3 keyboards are not supported.
+
+`scripts/test-usb-keyboard.sh` boots the USB image in QEMU with a `usb-kbd` behind a `usb-hub`. It checks that Right
+moves the focus, unplugs the keyboard and plugs it back in with `device_del`/`device_add`, then checks that Right
+still works. QEMU's sysbus-xhci zeroed its own default slot count and so reported 1 slot, which failed the
+keyboard's Enable Slot command with "No Slots Available". `patches/qemu-pi4-xhci.patch` now sets 32 slots, as on
+the VL805. QEMU's hub is full speed and has no transaction translator, so the high-speed-hub TT path is tested only
+on the Pi.
 
 ### USB-only boot: the image
 
 Use the entire `build/usb-only/pi4-tvos-usb.img` on a single USB 3 stick of 32 GB or more. Imaging erases the stick.
-Leave the microSD slot empty. Connect the stick directly to a blue port with other USB devices disconnected.
+Leave the microSD slot empty. Connect the stick directly to a blue port. A USB keyboard can go in any other port.
 The loader uses `rd=sd0 usbroot=1`. The name `sd0` is reused for the Pi block device. The transport
 is xHCI bulk-only SCSI instead of SDHCI. Only a directly attached SuperSpeed flash drive supporting
 512-byte logical sectors and bulk-only transport is supported. There is no hotplug or UAS support.
