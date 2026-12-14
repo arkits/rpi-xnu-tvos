@@ -101,6 +101,29 @@ index 51587b1..cf656f2 100644
  
          screen->disk_cache =
                  disk_cache_create(v3d_screen_get_name((struct pipe_screen *) screen),
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index ae827d9..f8b316b 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -683,6 +683,18 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+                 job->submit.in_sync_bcl = v3d->out_sync;
+         }
+ 
++        /* tvpi: what the job renders, for the kernel's account of the V3D's time (MiniV3D.cpp's runLists()): the
++         * thousands of pixels in its bounds, and whether it loads what was there before, stores, and clears in
++         * the tile buffer. The kernel reads it before it puts the job's number here. */
++        {
++                uint64_t w = job->draw_max_x > job->draw_min_x ? job->draw_max_x - job->draw_min_x : 0;
++                uint64_t h = job->draw_max_y > job->draw_min_y ? job->draw_max_y - job->draw_min_y : 0;
++                uint64_t k = (w * h + 1023) / 1024;
++
++                job->submit.pad = (uint32_t)(k > 0xfffff ? 0xfffff : k) | (job->load ? 1u << 20 : 0) |
++                                  (job->store ? 1u << 21 : 0) | (job->clear_tlb ? 1u << 22 : 0) | 1u << 23;
++        }
++
+         job->submit.flags = 0;
+         if (job->tmu_dirty_rcl && screen->has_cache_flush)
+                 job->submit.flags |= DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
 diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
 index 5abd6ee..527d29e 100644
 --- a/src/gallium/drivers/v3d/v3d_screen.c

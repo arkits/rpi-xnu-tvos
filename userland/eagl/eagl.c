@@ -1426,6 +1426,9 @@ pass_report(struct eagl *e)
  * gltight=0 turns it off.
  */
 static bool tight_on = true;
+/* glcompressed=1: what each of the first compressed pictures is, written down (some 20 lines, a third of a second of the
+   serial console, in the middle of an app opening) */
+static bool compressed_say;
 
 #define TIGHT_TEXTURES 128
 #define TIGHT_PROGRAMS 128
@@ -4190,7 +4193,7 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	if (level == 0) {
 		note_format("compressed", internal, 0, 0, width, height);
 	}
-	if (told < 40) {
+	if (told < 40 && compressed_say) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
 	}
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
@@ -4204,7 +4207,7 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	 * asked for over the first six hundred frames (see eagl_leave) and the pictures of the
 	 * switcher arrive long after that.
 	 */
-	if (told < 40) {
+	if (told < 40 && compressed_say) {
 		GLenum error = glGetError();
 		char head[3 * 32 + 1] = "";
 
@@ -4894,6 +4897,7 @@ install(void)
 		}
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		tight_on = strstr(arguments, "gltight=0") == NULL;
+		compressed_say = strstr(arguments, "glcompressed=1") != NULL;
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);
