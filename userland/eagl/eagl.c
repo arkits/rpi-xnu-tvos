@@ -77,6 +77,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -275,6 +276,23 @@ struct eagl {
 	GLint unclear_box[4];
 	GLfloat unclear_colour[4];
 	GLboolean unclear_boxed;
+	struct tight {                  /* CoreAnimation's textures drawn into: see tight_clear() */
+		GLuint texture;
+		GLint width, height;
+		bool known;             /* all of it but dirty is colour */
+		GLint dirty[4];         /* x0, y0, x1, y1: what has been drawn since it was cleared */
+		GLfloat colour[4];
+	} tights[128];
+	unsigned tight_count, tight_victim;
+	struct tight_program {          /* ... and the programs that draw into them */
+		GLuint program;
+		GLint matrix_at, position_at;
+		bool plain, matrix_set; /* gl_Position is vertex_matrix * vertex_position; the matrix given */
+		GLfloat matrix[16];
+	} tprograms[128];
+	unsigned tprogram_count;
+	GLboolean tight_boxed;          /* CoreAnimation's scissor, around a draw given one of ours */
+	GLint tight_box[4];
 	struct group_texture *groups;   /* CoreAnimation's textures: which are groups with a vibrant layer in them (group_draw_begin()) */
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
@@ -537,6 +555,7 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 }
 
 static void pass_report(struct eagl *e);
+static void tight_report(struct eagl *e);
 
 static void
 summary(struct eagl *e)
@@ -555,6 +574,7 @@ summary(struct eagl *e)
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
 	}
 	pass_report(e);
+	tight_report(e);
 	/* tvpi: where the time inside GL went since the last summary, the twelve costliest entries */
 	{
 		uint64_t all = 0;
@@ -1296,19 +1316,46 @@ static struct {
 	unsigned passes, cleared_passes, frames_at, most_in_frame, in_frame, frame;
 	unsigned by_size[5];            /* < 64 K pixels, < 256 K, < 1 M, < 2.5 M, more */
 	uint64_t pixels, cleared_pixels;
+	GLint box[4];                   /* what the draws of the open pass were held to (tight_draw()) */
+	bool unboxed;                   /* ... or one of them was not */
+	uint64_t boxed_pixels;          /* what the passes covered, so */
 } passes;
 
 static void
 pass_end(void)
 {
+	if (passes.open) {
+		passes.boxed_pixels += passes.unboxed ? passes.area :
+		    (uint64_t)(passes.box[2] - passes.box[0]) * (uint64_t)(passes.box[3] - passes.box[1]);
+	}
 	passes.open = false;
+}
+
+/* A draw of the open pass, held to this (x, y, width, height), or NULL: not held. */
+static void
+pass_box(const GLint *scissor)
+{
+	if (scissor == NULL) {
+		passes.unboxed = true;
+	} else if (scissor[2] > 0 && scissor[3] > 0) {
+		GLint x1 = scissor[0] + scissor[2], y1 = scissor[1] + scissor[3];
+
+		if (passes.box[2] <= passes.box[0]) {
+			passes.box[0] = scissor[0], passes.box[1] = scissor[1], passes.box[2] = x1, passes.box[3] = y1;
+		} else {
+			passes.box[0] = scissor[0] < passes.box[0] ? scissor[0] : passes.box[0];
+			passes.box[1] = scissor[1] < passes.box[1] ? scissor[1] : passes.box[1];
+			passes.box[2] = x1 > passes.box[2] ? x1 : passes.box[2];
+			passes.box[3] = y1 > passes.box[3] ? y1 : passes.box[3];
+		}
+	}
 }
 
 static void
 pass_note(struct eagl *e, bool clear)
 {
 	if (passes.open && (passes.framebuffer != e->framebuffer || passes.colour != e->colour)) {
-		passes.open = false;
+		pass_end();
 	}
 	if (!passes.open) {
 		GLint viewport[4] = { 0, 0, 0, 0 };
@@ -1321,6 +1368,8 @@ pass_note(struct eagl *e, bool clear)
 		passes.colour = e->colour;
 		passes.cleared = false;
 		passes.area = area;
+		memset(passes.box, 0, sizeof(passes.box));
+		passes.unboxed = false;
 		passes.passes++;
 		passes.pixels += area;
 		passes.by_size[area < 65536 ? 0 : area < 262144 ? 1 : area < 1048576 ? 2 : area < 2621440 ? 3 : 4]++;
@@ -1350,14 +1399,422 @@ pass_report(struct eagl *e)
 	frames = frames ? frames : 1;
 	say("hakios-gl:   passes: %u in %u frames (%u.%u a frame, %u at most in one), %llu.%llu megapixels a frame by their "
 	    "viewports; by size: %u under 64 K pixels, %u under 256 K, %u under 1 M, %u under 2.5 M, %u over; %u cleared "
-	    "(%llu.%llu megapixels a frame)\n", passes.passes, frames, passes.passes / frames, passes.passes * 10 / frames % 10,
+	    "(%llu.%llu megapixels a frame); %llu.%llu megapixels a frame held to what was drawn\n", passes.passes, frames, passes.passes / frames, passes.passes * 10 / frames % 10,
 	    passes.most_in_frame, passes.pixels / frames / 1000000, passes.pixels / frames / 100000 % 10, passes.by_size[0],
 	    passes.by_size[1], passes.by_size[2], passes.by_size[3], passes.by_size[4], passes.cleared_passes,
-	    passes.cleared_pixels / frames / 1000000, passes.cleared_pixels / frames / 100000 % 10);
+	    passes.cleared_pixels / frames / 1000000, passes.cleared_pixels / frames / 100000 % 10,
+	    passes.boxed_pixels / frames / 1000000, passes.boxed_pixels / frames / 100000 % 10);
 	passes.passes = passes.cleared_passes = passes.most_in_frame = 0;
-	passes.pixels = passes.cleared_pixels = 0;
+	passes.pixels = passes.cleared_pixels = passes.boxed_pixels = 0;
 	memset(passes.by_size, 0, sizeof(passes.by_size));
 	passes.frames_at = e->frames;
+}
+
+/*
+ * ---- tight passes ----
+ *
+ * CoreAnimation draws much of a frame into textures of its own the size of the display: it binds
+ * one, clears all of it, and draws into a small part (a shadow, a blurred cell: a few hundred
+ * pixels across). Mesa's v3d renders and stores every tile of what a clear covers, so each such
+ * pass costs a whole 1080p picture, two or three milliseconds of the GPU, fifteen times a frame.
+ *
+ * So, for each such texture: what has been drawn into it since it was last cleared (a rectangle
+ * that holds every draw, from the corners CoreAnimation gives and the matrix its program puts
+ * them through), and the colour all the rest is. A clear to that same colour then clears only
+ * that rectangle, or nothing; and each draw gets a scissor around its own corners, so that the
+ * pass covers only the tiles drawn in. What is in the texture comes out the same, pixel for pixel.
+ * gltight=0 turns it off.
+ */
+static bool tight_on = true;
+
+#define TIGHT_TEXTURES 128
+#define TIGHT_PROGRAMS 128
+#define TIGHT_MARGIN 2
+
+static struct {
+	unsigned full, cut, skipped, boxed, lost;               /* clears: as asked, made smaller, left out, scissored by CA; contents lost */
+	unsigned bounded, unbounded, untracked;                 /* draws */
+	uint64_t asked_pixels, cleared_pixels;                  /* what the clears would have covered, and what they did */
+	unsigned frames_at;
+} tight_stats;
+
+/* A texture of CoreAnimation's own that is drawn into: NULL if it is not one we know of. */
+static struct tight *
+tight_of(struct eagl *e, GLuint texture)
+{
+	if (texture == 0) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < e->tight_count; i++) {
+		if (e->tights[i].texture == texture) {
+			return &e->tights[i];
+		}
+	}
+	return NULL;
+}
+
+/* Something we cannot see wrote into it (or may have): nothing is known of what is in it. */
+static void
+tight_lost(struct eagl *e, GLuint texture)
+{
+	struct tight *t = tight_of(e, texture);
+
+	if (t != NULL && t->known) {
+		t->known = false;
+		tight_stats.lost++;
+	}
+}
+
+static void
+tight_forget(struct eagl *e, GLuint texture)
+{
+	struct tight *t = tight_of(e, texture);
+
+	if (t != NULL) {
+		*t = e->tights[--e->tight_count];
+	}
+}
+
+/* A texture attached to draw into: known from now on, its contents not yet. */
+static void
+tight_attach(struct eagl *e, GLuint texture)
+{
+	struct tight *t;
+	GLint width = 0, height = 0;
+
+	if (!tight_on || texture == 0 || (t = tight_of(e, texture)) != NULL) {
+		return;
+	}
+	if (e->tight_count == TIGHT_TEXTURES) {
+		/* (full: one goes, not the one being drawn into, and is no longer made smaller) */
+		e->tights[e->tight_victim % TIGHT_TEXTURES] = e->tights[--e->tight_count];
+		e->tight_victim++;
+	}
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	glBindTexture(GL_TEXTURE_2D, e->unit < 8 ? e->bound[e->unit] : 0);
+	if (width <= 0 || height <= 0) {
+		return;
+	}
+	t = &e->tights[e->tight_count++];
+	memset(t, 0, sizeof(*t));
+	t->texture = texture;
+	t->width = width;
+	t->height = height;
+}
+
+/* glTexImage2D: a new picture (maybe a new size). */
+static void
+tight_specified(struct eagl *e, GLuint texture, GLsizei width, GLsizei height)
+{
+	struct tight *t = tight_of(e, texture);
+
+	if (t != NULL) {
+		t->known = false;
+		t->width = width;
+		t->height = height;
+	}
+}
+
+static void
+tight_grow(struct tight *t, const GLint box[4])
+{
+	if (box[2] <= box[0] || box[3] <= box[1]) {
+		return;
+	}
+	if (t->dirty[2] <= t->dirty[0] || t->dirty[3] <= t->dirty[1]) {
+		memcpy(t->dirty, box, sizeof(t->dirty));
+		return;
+	}
+	t->dirty[0] = box[0] < t->dirty[0] ? box[0] : t->dirty[0];
+	t->dirty[1] = box[1] < t->dirty[1] ? box[1] : t->dirty[1];
+	t->dirty[2] = box[2] > t->dirty[2] ? box[2] : t->dirty[2];
+	t->dirty[3] = box[3] > t->dirty[3] ? box[3] : t->dirty[3];
+}
+
+/*
+ * A glClear has just been put off (e->unclear and the rest): made smaller, or left out, when all
+ * that it would change is what was drawn since the last.
+ */
+static void
+tight_clear(struct eagl *e)
+{
+	struct tight *t = tight_on ? tight_of(e, e->colour) : NULL;
+	GLboolean mask[4] = { 0, 0, 0, 0 };
+	uint64_t all;
+
+	if (t == NULL || !(e->unclear & GL_COLOR_BUFFER_BIT)) {
+		return;
+	}
+	all = (uint64_t)t->width * (uint64_t)t->height;
+	if (image_of(e, e->colour) != NULL) {
+		/* (an IOSurface: those have writers of their own) */
+		tight_forget(e, e->colour);
+		return;
+	}
+	glGetBooleanv(0x0c23 /* GL_COLOR_WRITEMASK */, mask);
+	if (!mask[0] || !mask[1] || !mask[2] || !mask[3]) {
+		tight_lost(e, e->colour);
+		return;
+	}
+	if (e->unclear_boxed) {
+		/* CoreAnimation's own scissor: that part is now a colour that may not be the rest's */
+		GLint box[4] = { e->unclear_box[0], e->unclear_box[1], e->unclear_box[0] + e->unclear_box[2],
+			         e->unclear_box[1] + e->unclear_box[3] };
+
+		box[0] = box[0] < 0 ? 0 : box[0];
+		box[1] = box[1] < 0 ? 0 : box[1];
+		box[2] = box[2] > t->width ? t->width : box[2];
+		box[3] = box[3] > t->height ? t->height : box[3];
+		tight_grow(t, box);
+		tight_stats.boxed++;
+		return;
+	}
+	tight_stats.asked_pixels += all;
+	if (e->unclear != GL_COLOR_BUFFER_BIT || !t->known || memcmp(t->colour, e->unclear_colour, sizeof(t->colour)) != 0) {
+		t->known = true;
+		memcpy(t->colour, e->unclear_colour, sizeof(t->colour));
+		memset(t->dirty, 0, sizeof(t->dirty));
+		tight_stats.full++;
+		tight_stats.cleared_pixels += all;
+		return;
+	}
+	if (t->dirty[2] <= t->dirty[0] || t->dirty[3] <= t->dirty[1]) {
+		e->unclear = 0;                 /* all of it is that colour already */
+		tight_stats.skipped++;
+		return;
+	}
+	e->unclear_boxed = 1;
+	e->unclear_box[0] = t->dirty[0];
+	e->unclear_box[1] = t->dirty[1];
+	e->unclear_box[2] = t->dirty[2] - t->dirty[0];
+	e->unclear_box[3] = t->dirty[3] - t->dirty[1];
+	tight_stats.cut++;
+	tight_stats.cleared_pixels += (uint64_t)e->unclear_box[2] * (uint64_t)e->unclear_box[3];
+	memset(t->dirty, 0, sizeof(t->dirty));
+}
+
+/* ---- ... and what a program does with its corners */
+
+static struct tight_program *
+tight_program_of(struct eagl *e, GLuint program)
+{
+	for (unsigned i = 0; i < e->tprogram_count; i++) {
+		if (e->tprograms[i].program == program) {
+			return &e->tprograms[i];
+		}
+	}
+	return NULL;
+}
+
+/* Is gl_Position written once in this text, and that as the matrix times the corner? */
+static bool
+tight_plain_position(const char *text)
+{
+	unsigned writes = 0;
+	const char *at;
+
+	if (strstr(text, "gl_Position = vertex_matrix * vertex_position;") == NULL) {
+		return false;
+	}
+	for (at = text; (at = strstr(at, "gl_Position")) != NULL; ) {
+		at += 11;
+		while (*at == ' ' || *at == '\t' || *at == '.' || (*at >= 'a' && *at <= 'z')) {
+			at++;
+		}
+		if ((at[0] == '=' && at[1] != '=') || ((at[0] == '+' || at[0] == '-' || at[0] == '*' || at[0] == '/') &&
+		    at[1] == '=') || (at[0] == '+' && at[1] == '+') || (at[0] == '-' && at[1] == '-')) {
+			writes++;
+		}
+	}
+	return writes == 1;
+}
+
+/* glLinkProgram, linked: which of CoreAnimation's programs place their corners plainly. */
+static void
+tight_linked(struct eagl *e, GLuint program)
+{
+	struct tight_program *p = tight_program_of(e, program);
+	GLuint shaders[4];
+	GLsizei count = 0;
+	GLint type = 0;
+	bool plain = false;
+	static char text[32768];
+
+	if (!tight_on) {
+		return;
+	}
+	if (p == NULL) {
+		if (e->tprogram_count == TIGHT_PROGRAMS) {
+			return;
+		}
+		p = &e->tprograms[e->tprogram_count++];
+	}
+	memset(p, 0, sizeof(*p));
+	p->program = program;
+	glGetAttachedShaders(program, 4, &count, shaders);
+	for (GLsizei i = 0; i < count; i++) {
+		glGetShaderiv(shaders[i], 0x8b4f /* GL_SHADER_TYPE */, &type);
+		if (type == 0x8b31 /* GL_VERTEX_SHADER */) {
+			text[0] = 0;
+			glGetShaderSource(shaders[i], sizeof(text), NULL, text);
+			plain = tight_plain_position(text);
+		}
+	}
+	p->matrix_at = glGetUniformLocation(program, "vertex_matrix");
+	p->position_at = glGetAttribLocation(program, "vertex_position");
+	p->plain = plain && p->matrix_at >= 0 && p->position_at >= 0 && p->position_at < 8;
+}
+
+/*
+ * Before a draw into a texture we know of: the rectangle it can touch, in pixels (x0, y0, x1, y1),
+ * added to what has been drawn there. false: not known (and then neither is what is in it).
+ */
+static bool
+tight_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count, GLint scissor[4])
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	struct tight *t = tight_of(e, e->colour);
+	const GLfloat *m;
+	const uint8_t *array;
+	GLint at, size, view[4], box[4], ca_box[4];
+	size_t stride;
+	float low[2] = { 1e30f, 1e30f }, high[2] = { -1e30f, -1e30f };
+
+	if (!tight_on || e->framebuffer == 0) {
+		return false;
+	}
+	if (t == NULL || !t->known) {
+		tight_stats.untracked++;
+	}
+	if (e->program != 0) {
+		struct tight_program *p = tight_program_of(e, e->program);
+
+		if (p == NULL || !p->plain || !p->matrix_set) {
+			goto unknown;
+		}
+		m = p->matrix;
+		at = p->position_at;
+	} else {
+		m = e->matrix != NULL ? e->matrix : identity;   /* (ours: see plain_draw_begin()) */
+		at = 0;
+	}
+	if ((mode != GL_TRIANGLES && mode != 5 /* strip */ && mode != 6 /* fan */) || count <= 0 ||
+	    (array = e->arrays[at].pointer) == NULL || e->arrays[at].type != 0x1406 /* GL_FLOAT */ ||
+	    (size = e->arrays[at].size) < 2 || size > 4) {
+		goto unknown;
+	}
+	stride = e->arrays[at].stride ? (size_t)e->arrays[at].stride : (size_t)size * 4;
+	glGetIntegerv(0x0ba2 /* GL_VIEWPORT */, view);
+	for (GLsizei i = 0; i < count; i++) {
+		unsigned vertex = indices == NULL ? (unsigned)(first + i) : type == 0x1403 ? ((const uint16_t *)indices)[i] :
+		    type == 0x1401 ? ((const uint8_t *)indices)[i] : ((const uint32_t *)indices)[i];
+		float v[4] = { 0, 0, 0, 1 }, clip[4];
+
+		memcpy(v, array + (size_t)vertex * stride, (size_t)size * 4);
+		for (int r = 0; r < 4; r++) {
+			clip[r] = m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3];
+		}
+		if (!(clip[3] > 1e-6f)) {
+			goto unknown;           /* (behind the eye, or a NaN: it would have to be clipped) */
+		}
+		for (int c = 0; c < 2; c++) {
+			float ndc = clip[c] / clip[3];
+
+			ndc = ndc < -1.f ? -1.f : ndc > 1.f ? 1.f : ndc;
+			if (ndc != ndc) {
+				goto unknown;
+			}
+			low[c] = ndc < low[c] ? ndc : low[c];
+			high[c] = ndc > high[c] ? ndc : high[c];
+		}
+	}
+	box[0] = (GLint)floorf((float)view[0] + (low[0] + 1.f) * (float)view[2] * .5f) - TIGHT_MARGIN;
+	box[1] = (GLint)floorf((float)view[1] + (low[1] + 1.f) * (float)view[3] * .5f) - TIGHT_MARGIN;
+	box[2] = (GLint)ceilf((float)view[0] + (high[0] + 1.f) * (float)view[2] * .5f) + TIGHT_MARGIN;
+	box[3] = (GLint)ceilf((float)view[1] + (high[1] + 1.f) * (float)view[3] * .5f) + TIGHT_MARGIN;
+	/* within the viewport and the texture (nothing is drawn outside either) */
+	box[0] = box[0] < view[0] ? view[0] : box[0];
+	box[1] = box[1] < view[1] ? view[1] : box[1];
+	box[2] = box[2] > view[0] + view[2] ? view[0] + view[2] : box[2];
+	box[3] = box[3] > view[1] + view[3] ? view[1] + view[3] : box[3];
+	box[0] = box[0] < 0 ? 0 : box[0];
+	box[1] = box[1] < 0 ? 0 : box[1];
+	if (t != NULL) {
+		box[2] = box[2] > t->width ? t->width : box[2];
+		box[3] = box[3] > t->height ? t->height : box[3];
+	}
+	/* ... and CoreAnimation's own scissor */
+	e->tight_boxed = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, e->tight_box);
+	if (e->tight_boxed) {
+		memcpy(ca_box, e->tight_box, sizeof(ca_box));
+		box[0] = box[0] < ca_box[0] ? ca_box[0] : box[0];
+		box[1] = box[1] < ca_box[1] ? ca_box[1] : box[1];
+		box[2] = box[2] > ca_box[0] + ca_box[2] ? ca_box[0] + ca_box[2] : box[2];
+		box[3] = box[3] > ca_box[1] + ca_box[3] ? ca_box[1] + ca_box[3] : box[3];
+	}
+	if (box[2] < box[0]) {
+		box[2] = box[0];
+	}
+	if (box[3] < box[1]) {
+		box[3] = box[1];
+	}
+	if (t != NULL && t->known) {
+		tight_grow(t, box);
+	}
+	scissor[0] = box[0];
+	scissor[1] = box[1];
+	scissor[2] = box[2] - box[0];
+	scissor[3] = box[3] - box[1];
+	tight_stats.bounded++;
+	return true;
+
+unknown:
+	tight_stats.unbounded++;
+	if (t != NULL && t->known) {
+		t->known = false;
+		tight_stats.lost++;
+	}
+	return false;
+}
+
+/* Around the draw itself (after whatever the draw is made into: group_draw_begin(), plain_draw_begin()). */
+static void
+tight_scissor(struct eagl *e, const GLint scissor[4])
+{
+	if (!e->tight_boxed) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+}
+
+static void
+tight_unscissor(struct eagl *e)
+{
+	glScissor(e->tight_box[0], e->tight_box[1], e->tight_box[2], e->tight_box[3]);
+	if (!e->tight_boxed) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+}
+
+static void
+tight_report(struct eagl *e)
+{
+	unsigned frames = e->frames - tight_stats.frames_at;
+
+	if (!tight_on || tight_stats.bounded + tight_stats.unbounded == 0) {
+		return;
+	}
+	frames = frames ? frames : 1;
+	say("hakios-gl:   tight: clears %u as asked, %u made smaller, %u left out, %u scissored already; %llu.%llu of "
+	    "%llu.%llu megapixels a frame cleared; draws %u bounded, %u not (%u into what is not known); contents lost %u times\n",
+	    tight_stats.full, tight_stats.cut, tight_stats.skipped, tight_stats.boxed, tight_stats.cleared_pixels / frames / 1000000,
+	    tight_stats.cleared_pixels / frames / 100000 % 10, tight_stats.asked_pixels / frames / 1000000,
+	    tight_stats.asked_pixels / frames / 100000 % 10, tight_stats.bounded, tight_stats.unbounded, tight_stats.untracked, tight_stats.lost);
+	memset(&tight_stats, 0, sizeof(tight_stats));
+	tight_stats.frames_at = e->frames;
 }
 
 /* Something is about to be drawn into the framebuffer that is bound. */
@@ -1433,7 +1890,12 @@ my_glClear(void *context, GLbitfield mask)
 		e->unclear_boxed = glIsEnabled(GL_SCISSOR_TEST);
 		glGetIntegerv(GL_SCISSOR_BOX, e->unclear_box);
 		glGetFloatv(GL_COLOR_CLEAR_VALUE, e->unclear_colour);
+		tight_clear(e);
+		if (e->unclear & GL_COLOR_BUFFER_BIT) {
+			pass_box(e->unclear_boxed ? e->unclear_box : NULL);
+		}
 	} else {
+		pass_box(NULL);
 		glClear(mask);
 	}
 	EAGL_LEAVE(e, 0x58);
@@ -2808,6 +3270,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 
 	g->state = GROUP_NONE;
 	group_flattened++;
+	tight_lost(e, texture);         /* (drawn into all over, by us) */
 	flat[3] = alpha;
 	for (int i = 0; i < 3; i++) {
 		flat[i] = clamp01(g->colours[16 + i] * alpha);
@@ -3042,6 +3505,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 
 	if (e->unclear != 0 && reads_what_it_writes(e)) {
 		e->unclear = 0;
+		tight_lost(e, e->colour);       /* (not cleared after all) */
 	}
 	clear_now(e);
 	if (e->program != 0) {
@@ -3270,6 +3734,16 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
+	if (e->tprogram_count != 0) {
+		struct tight_program *p = tight_program_of(e, e->program);
+
+		if (p != NULL && location == p->matrix_at && count >= 1) {
+			p->matrix_set = !transpose && value != NULL;
+			if (p->matrix_set) {
+				memcpy(p->matrix, value, sizeof(p->matrix));
+			}
+		}
+	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
@@ -3298,8 +3772,8 @@ static void
 my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 {
 	struct eagl *e = context;
-	GLint enabled[4] = { 1, 1, 1, 1 };
-	bool plain;
+	GLint enabled[4] = { 1, 1, 1, 1 }, scissor[4];
+	bool plain, bounded;
 
 	EAGL_ENTER(e, 0x210);
 	drawing(e);
@@ -3313,14 +3787,28 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (trace_placing) {
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
+	bounded = tight_draw(e, mode, 0, NULL, first, count, scissor);
+	pass_box(bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
 	} else if (group_draw_begin(e, enabled)) {
+		if (bounded) {
+			tight_scissor(e, scissor);
+		}
 		glDrawArrays(mode, first, count);
+		if (bounded) {
+			tight_unscissor(e);
+		}
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
+		if (bounded) {
+			tight_scissor(e, scissor);
+		}
 		glDrawArrays(mode, first, count);
+		if (bounded) {
+			tight_unscissor(e);
+		}
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
@@ -3338,8 +3826,8 @@ static void
 my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
 	struct eagl *e = context;
-	GLint enabled[4] = { 1, 1, 1, 1 };
-	bool plain;
+	GLint enabled[4] = { 1, 1, 1, 1 }, scissor[4];
+	bool plain, bounded;
 
 	EAGL_ENTER(e, 0x220);
 	drawing(e);
@@ -3353,14 +3841,28 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	if (trace_placing) {
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
+	bounded = tight_draw(e, mode, type, indices, 0, count, scissor);
+	pass_box(bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
 	} else if (group_draw_begin(e, enabled)) {
+		if (bounded) {
+			tight_scissor(e, scissor);
+		}
 		glDrawElements(mode, count, type, indices);
+		if (bounded) {
+			tight_unscissor(e);
+		}
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
+		if (bounded) {
+			tight_scissor(e, scissor);
+		}
 		glDrawElements(mode, count, type, indices);
+		if (bounded) {
+			tight_unscissor(e);
+		}
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
@@ -3442,6 +3944,7 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 		image_forget(e, textures[i]);
 		vblur_forget(e, textures[i]);
 		group_forget(e, textures[i]);
+		tight_forget(e, textures[i]);
 		if (textures[i] == e->colour) {
 			e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
 		}
@@ -3531,6 +4034,9 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		group_forget(e, e->bound[e->unit]);
+		if (level == 0) {
+			tight_specified(e, e->bound[e->unit], width, height);
+		}
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
@@ -3555,6 +4061,9 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 		    pixels);
 	}
 	clear_now(e);
+	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		tight_lost(e, e->bound[e->unit]);
+	}
 	if (target == GL_TEXTURE_2D && e->unit < 8 && e->groups != NULL) {
 		group_read(e, e->bound[e->unit]);
 		group_forget(e, e->bound[e->unit]);
@@ -3575,6 +4084,9 @@ my_glCopyTexSubImage2D(void *context, GLenum target, GLint level, GLint x0, GLin
 		eagl_trace("glCopyTexSubImage2D(%#x, %d, %d, %d, %d, %d, %d, %d)\n", target, level, x0, y0, x, y, width, height);
 	}
 	clear_now(e);
+	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		tight_lost(e, e->bound[e->unit]);
+	}
 	if (e->groups != NULL) {
 		group_read(e, e->colour);
 		if (target == GL_TEXTURE_2D && e->unit < 8) {
@@ -3681,6 +4193,9 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	if (told < 40) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
 	}
+	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		tight_lost(e, e->bound[e->unit]);
+	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	/*
 	 * A format the driver has not got is refused here, and then the texture stays undefined and
@@ -3763,6 +4278,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
 		pass_end();
+		if (level == 0 && image_of(e, texture) == NULL) {
+			tight_attach(e, texture);
+		}
 	}
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
@@ -4012,6 +4530,8 @@ my_glLinkProgram(void *context, GLuint program)
 	if (!good) {
 		glGetProgramInfoLog(program, sizeof(said), NULL, said);
 		say("hakios-gl: A PROGRAM DOES NOT LINK (program %u): %s\n", program, said);
+	} else {
+		tight_linked(e, program);
 	}
 	EAGL_LEAVE(e, 0x12c0);
 }
@@ -4024,6 +4544,11 @@ my_glDeleteProgram(void *context, GLuint name)
 
 	EAGL_ENTER(e, 0x1280);
 	if (glIsProgram(name)) {
+		struct tight_program *p = tight_program_of(e, name);
+
+		if (p != NULL) {
+			*p = e->tprograms[--e->tprogram_count];
+		}
 		glDeleteProgram(name);
 	} else {
 		glDeleteShader(name);
@@ -4368,6 +4893,7 @@ install(void)
 			glprof_start();
 		}
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
+		tight_on = strstr(arguments, "gltight=0") == NULL;
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);
