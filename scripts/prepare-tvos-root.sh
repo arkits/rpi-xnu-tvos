@@ -15,6 +15,7 @@
 #  - Watchdog scales: under QEMU's TCG every app misses FrontBoard's launch watchdog (10 s).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
+source "$RPX_ROOT/userland/apps.sh"
 R=${1:-$RPX_ROOT/build/sd/root}
 OUT=$RPX_ROOT/build/sd/owners-extra.txt
 [ -f "$R/System/Library/CoreServices/SystemVersion.plist" ] || { echo "no tvOS root at $R"; exit 1; }
@@ -85,16 +86,16 @@ if [ -f "$RPX_ROOT/build/userland/libOSMesa.8.dylib" ] && [ -f "$RPX_ROOT/build/
   cp "$RPX_ROOT/build/userland/libOSMesa.8.dylib" "$R/usr/local/lib/"; own 0 0 usr/local/lib/libOSMesa.8.dylib
   cp "$RPX_ROOT/build/userland/tvpi-gltest" "$R/usr/local/bin/"; own 0 0 usr/local/bin/tvpi-gltest
   # the window server on OpenGL ES (userland/eagl): there, and used only with the boot-arg exec_env=backboardd:TVPI_GL=...
-  "$RPX_ROOT/userland/eagl/build.sh" "$RPX_ROOT/build/userland/libtvpi-gl.dylib" >/dev/null 2>&1
+  quiet "$RPX_ROOT/userland/eagl/build.sh" "$RPX_ROOT/build/userland/libtvpi-gl.dylib"
   cp "$RPX_ROOT/build/userland/libtvpi-gl.dylib" "$R/usr/local/lib/"; own 0 0 usr/local/lib/libtvpi-gl.dylib
 fi
-# HelloTV.app: an app of our own (userland/hello), in /Applications beside Apple's. HELLO=0 leaves it out.
-rm -rf "$R/Applications/HelloTV.app"
-if [ "${HELLO:-1}" = 1 ]; then
-  "$RPX_ROOT/userland/hello/build.sh" "$RPX_ROOT/build/userland/HelloTV.app" >/dev/null 2>&1
-  cp -R "$RPX_ROOT/build/userland/HelloTV.app" "$R/Applications/"
-  (cd "$R" && find Applications/HelloTV.app) | while read -r f; do own 0 0 "$f"; done
-fi
+# The apps of our own (userland/apps.sh has the list), in /Applications beside Apple's. TVOS_APPS= leaves them out.
+# Built before the installed ones are removed, so a failed build leaves those in place.
+build_tvos_apps
+install_tvos_apps "$R"
+for app in $(tvos_app_bundles); do
+  (cd "$R" && find "Applications/$app.app") | while read -r f; do own 0 0 "$f"; done
+done
 # PreBoard's failed-boot count and recovery record (see above)
 rm -f "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount" \
       "$R/private/var/mobile/Library/Caches/com.apple.PreBoard/RecoveryActions"
@@ -109,26 +110,7 @@ elif [ -d "$HAL/HAL/BTAudioHALPlugin.driver" ]; then
   mkdir -p "$HAL/HAL.disabled"; mv "$HAL/HAL/BTAudioHALPlugin.driver" "$HAL/HAL.disabled/"
 fi
 
-# LaunchServices' database, if an earlier boot saved one with only the apps that need no data container (7 of the
-# 54 in /Applications: the Home screen then had Photos and Settings only). lsd asked MobileInstallation for each
-# app's data container per persona, and with no personas on this kernel none was made, so the others were dropped
-# without an error; libtvpi now tells lsd and installd the device has no personas (docs/TVOS-BRINGUP.md, 23). A
-# store without the Music app is such a one: it is removed, and lsd rebuilds it at the next boot (a few seconds).
-# So is one without HelloTV when HelloTV is installed: lsd doesn't notice a new app in /Applications by itself.
-for meta in "$R"/private/var/containers/Data/System/*/.com.apple.mobile_container_manager.metadata.plist; do
-  [ "$(plutil -extract MCMMetadataIdentifier raw "$meta" 2>/dev/null)" = com.apple.lsd ] || continue
-  C=$(dirname "$meta")/Library/Caches
-  # mode 000 on the device, and macOS honours it here: the parent first, in its own chmod, then Caches
-  chmod u+rwx "$(dirname "$C")" && chmod u+rwx "$C" || continue
-  stale() {
-    ! grep -q -a 'com.apple.TVMusic' "$C"/com.apple.LaunchServices-*.csstore && return 0
-    [ -d "$R/Applications/HelloTV.app" ] && ! grep -q -a 'org.rpi-xnu.HelloTV' "$C"/com.apple.LaunchServices-*.csstore
-  }
-  if ls "$C"/com.apple.LaunchServices-*.csstore >/dev/null 2>&1 && stale; then
-    rm -f "$C"/*com.apple.LaunchServices-*.csstore && echo "LaunchServices database without the Home screen apps removed: lsd rebuilds it"
-  fi
-  chmod 000 "$C" "$(dirname "$C")"
-done
+refresh_tvos_app_list "$R"   # LaunchServices' database, if it is without some of the apps
 
 # Files macOS leaves on a volume it mounted
 rm -rf "$R/.fseventsd" "$R/.Spotlight-V100" "$R/.Trashes" 2>/dev/null || true

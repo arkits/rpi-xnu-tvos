@@ -796,17 +796,35 @@ What it took, besides the persona fix of section 23 (which any app with a data c
   code, so it needs no provisioning profile and no entitlements.
 - **Being shown:** a bundle ID outside `com.apple` is enabled once `EnforceProvisioningOnSystemApps` is off. An app
   that isn't in `DefaultOrder.plist` goes to the front of the Home screen.
-- **The icon:** tvOS takes a layered image stack, not a PNG. `make-icon.swift` draws the layers (a gradient and "Hi")
-  and the Top Shelf images. `build.sh` lays out the `.brandassets` catalog, and `actool` compiles `Assets.car` and
+- **The icon:** tvOS takes a layered image stack, not a PNG. `userland/common/make-icon.swift` draws the layers (a
+  gradient and "Hi") and the Top Shelf images. `userland/common/build-app.sh` lays out the `.brandassets` catalog, and `actool` compiles `Assets.car` and
   the `CFBundleIcons` keys of `Info.plist`.
 - **LaunchServices:** lsd doesn't notice a new app in `/Applications`. `prepare-tvos-root.sh` also removes a saved
-  database without HelloTV's bundle ID (`org.rpi-xnu.HelloTV`), and lsd registers 55 apps at the next boot.
+  database that lacks the bundle ID of one of our apps, and lsd registers 55 apps at the next boot.
 - **Its log:** `exec_env=HelloTV:DYLD_INSERT_LIBRARIES=/usr/local/lib/libtvpi.dylib;OS_ACTIVITY_DT_MODE=YES` puts
   its `NSLog` lines on the serial console.
 
-Another app goes the same way: a directory like `userland/hello` and a copy in `prepare-tvos-root.sh`, with its
-bundle ID added to the LaunchServices check. Apps installed the App Store way (installd, `/var/containers/Bundle`)
+Another app goes the same way: a directory like `userland/hello`, whose `build.sh` sets a few variables and sources
+`userland/common/build-app.sh`, and an entry in `userland/apps.sh`. Apps installed the App Store way (installd, `/var/containers/Bundle`)
 were not tried.
+
+#### DebugTV and TubeTV
+
+Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
+
+- **Presses.** An arrow or Return from a keyboard comes to an app as `UIPressType` 2000 + its HID usage (Up is 2082), not
+  as the remote's types; `userland/common/press.h` maps them. Escape and the port's Home key both come as Menu (5).
+  libtvpi sends every key as a 30 ms tap, so an app never sees one held. TubeTV gives Menu to the page as Back, and
+  leaves at three quick presses.
+- **DebugTV** reads the SoC's temperature, clock and throttle flags from `kern.tvpi_board`, a string that the kernel's
+  performance report (`bcm_usb_kbd.h`) fills. A kernel without it: the page says so.
+- **TubeTV** is `youtube.com/tv` in a `WKWebView`. The SDK for tvOS has no WebKit but the system does, so the app loads
+  it with `dlopen` and declares what it uses. YouTube serves the television page only to a television's User-Agent
+  (`TUBE_UA`; `TUBE_URL` for another page).
+- **Most videos don't play in it.** This WebKit (8624.1.16.13.2) has no Media Source: the classes aren't in it, and
+  the preference changes nothing. YouTube falls back to one 640x360 H.264 MP4, which few videos still have (1 of 5
+  tried). Apple's software H.264 decoder plays that one. HEVC, VP9 and AV1 have no decoder here.
+- **JavaScript** runs in WebKit's interpreter, without the JIT, so expect the page to be slow on a Pi (not measured).
 
 ## 25. The Pi 4's GPU
 

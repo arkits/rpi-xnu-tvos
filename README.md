@@ -52,11 +52,8 @@ for the research, the findings and the phased plan.
     FaceTime closes itself: it needs a nearby iPhone as its camera.
 
     ![tvOS Home screen with its 11 apps](docs/tvos-home-apps.png)
-  - **An app of our own**: `userland/hello` (HelloTV), a UIKit app built with the Xcode tvOS SDK and ad-hoc signed, is
-    installed by `update-tvos-sd.sh` and opens from the Home screen (section 24):
-
-    ![HelloTV on the Home screen](docs/tvos-hello-home.png)
-    ![HelloTV running](docs/tvos-hello-app.png)
+  - **Apps of our own**, built with the Xcode tvOS SDK, ad-hoc signed, and put on the Home screen by the same scripts
+    that prepare the root (see [Our apps](#our-apps) and section 24).
   - **Real Pi 4 boot drive**: `scripts/make-pi4-usb.sh /Volumes/NAME` writes the firmware, a console loader and a
     tvOS-from-SD loader onto a FAT32 stick, with CPU 0 variants for both. A 4 GB Pi 4B booted the four-core RAM-disk
     console to `darwin#`, and **booted tvOS to the Home screen** from the USB-only image, which puts the firmware and
@@ -65,6 +62,34 @@ for the research, the findings and the phased plan.
   - Setup (`SETUP=1`) stops at its black Hello screen waiting for a Bluetooth remote (section 20).
   - Earlier milestones: the boot logo (`docs/tvos-bootlogo.png`) and PreBoard's Recovery Mode
     (`docs/tvos-preboard-recovery.png`).
+
+## Our apps
+
+UIKit apps in `userland/`, listed in `userland/apps.sh`. `make-tvos-sd.sh`, `update-tvos-sd.sh` and the USB root build
+and install all of them; `TVOS_APPS="hello debug"` picks some, `TVOS_APPS=` none. `scripts/install-apps.sh IMAGE`
+puts just the apps into an image that exists. The screenshots are from QEMU with `HVF`; the two new apps have not run
+on a real Pi yet.
+
+![The Home screen with Debug, Hello and YouTube Web in front of Apple's apps](docs/tvos-apps-home.png)
+
+**Debug** (`userland/debug`, DebugTV): system, sensors (SoC temperature, clock, throttling), buttons, screen patterns
+and a frame-rate test, processors and memory, network, sound, video decoders and WebKit, game controllers. The board's
+sensors need the kernel's `kern.tvpi_board` sysctl, for now on its own branch of arkits/xnu
+(`tvpi-board-sysctl`, one commit on `rpi4-tvos`); the values here are QEMU's.
+
+![Debug: sensors](docs/tvos-debug-sensors.png)
+![Debug: the button test](docs/tvos-debug-buttons.png)
+
+**YouTube Web** (`userland/youtube`, TubeTV): `youtube.com/tv` in a full-screen WebKit view, driven by the remote's
+keys. Browsing works, but **most videos don't play**: 4 of the 5 tried said "This video format is not supported".
+tvOS's WebKit is built without Media Source, so YouTube can only send a plain 640x360 MP4, and has one for few videos.
+Menu is Back; press it three times quickly to leave.
+
+![YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)](docs/tvos-tubetv.png)
+
+**Hello** (`userland/hello`, HelloTV): "Hello, world" and a button. The one to copy for a new app.
+
+![HelloTV running](docs/tvos-hello-app.png)
 
 ## Layout
 ```
@@ -76,9 +101,11 @@ scripts/build-kernel-archives.sh libpthread/HFS kernel archives built with XNU's
 scripts/qemu-run.sh             headless QEMU boot, wait for a serial marker, screendump
 scripts/make-tvos-sd.sh         tvOS SD image: format, copy, first-boot files, job trim, ownership
 scripts/prepare-tvos-root.sh    first-boot files (persona.kb, migration plist, watchdog prefs)
+scripts/install-apps.sh         our apps alone, into a mounted root or an image
 scripts/mount-tvos.sh           attach + mount build/sd/tvos.img on macOS (to inspect/edit)
 scripts/boot-tvos.sh            build the loader for an SD root and boot tvOS in QEMU
 scripts/tv-key.sh               press keys on the running tvOS (through build/qemu/serial.sock)
+userland/apps.sh    the list of our tvOS apps, and how they are built and installed
 tools/hfs-chown.py              rewrite file owners inside an HFS+ image offline (no sudo)
 tools/trim-jobs.py              drop launchd jobs for hardware we don't have
 tools/mkidentity-tv.py          device identity for the loader, from the IPSW DeviceTree
@@ -111,7 +138,7 @@ deps/               KDK 26.5, Swift snapshot toolchain, tvOS IPSW (not in git; A
 
 | Repository | Branch | What it is |
 | --- | --- | --- |
-| [arkits/rpi-xnu-tvos](https://github.com/arkits/rpi-xnu-tvos) | `main` | this one: scripts, tools, libtvpi, HelloTV, docs |
+| [arkits/rpi-xnu-tvos](https://github.com/arkits/rpi-xnu-tvos) | `main` | this one: scripts, tools, libtvpi, our apps, docs |
 | [arkits/xnu-on-pi](https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos) | `rpi4-tvos` | submodule `src/xnu-on-pi`: the build superproject and the Embedded Swift loader, with our changes |
 | [arkits/xnu](https://github.com/arkits/xnu/tree/rpi4-tvos) | `rpi4-tvos` | submodule `src/xnu-on-pi/xnu`: the kernel, with the BCM2711, tvOS and QEMU work |
 

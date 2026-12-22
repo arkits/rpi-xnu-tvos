@@ -9,8 +9,8 @@
 #   - DNS answered and TCP connections to the outside opened after the handover (internet traffic).
 # The screenshot (settings-network.png) must show Ethernet, 10.0.2.15, 255.255.255.0, 10.0.2.2, 10.0.2.3 and
 # 52:54:00:12:34:56: look at it.
-# Keys (QEMU's USB keyboard): from the Home screen Down and Right x6 to Settings (the last on the second row; more
-# Rights than apps stop there), Return; Down x9 to Network (General, Profiles and Accounts,
+# Keys (QEMU's USB keyboard): from the Home screen Down x2 and Right x6 to Settings (the last on the last row, the
+# second or third; more Downs and Rights than apps stop there), Return; Down x9 to Network (General, Profiles and Accounts,
 # Video and Audio, Screen Saver, Notifications, AirPlay and Apple Home, Remotes and Devices, Accessibility, Apps), Return.
 # Results: build/qemu-settings-net/{serial.log,eth.pcap,home.png,settings.png,settings-network.png}
 set -euo pipefail
@@ -48,7 +48,7 @@ wait_for() { # pattern timeout_s
 fail=0
 wait_for 'HeadBoard.*created surface.*400x240' ${TIMEOUT:-1200} || fail=1
 sleep ${SETTLE:-60}; shot home
-keys down right right right right right right; shot focus
+keys down down right right right right right right; shot focus
 keys ret; sleep ${APP_S:-30}; shot settings
 keys down down down down down down down down down; sleep 3; shot focus-network
 keys ret; sleep ${PAGE_S:-15}; shot settings-network

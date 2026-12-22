@@ -7,6 +7,13 @@ export AVAILABILITY_PL_OVERRIDE="$XOP/AvailabilityVersions/dst/usr/local/libexec
 export USER_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 export LLD=/opt/homebrew/opt/lld/bin/ld.lld
 export OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
+# quiet CMD...: run it without its output, unless it fails: then all of the output goes to stderr, and its status is returned.
+quiet() {
+  local out rc=0
+  out=$("$@" 2>&1) || rc=$?
+  [ $rc = 0 ] || printf '%s\nfailed (exit %s): %s\n' "$out" "$rc" "$*" >&2
+  return $rc
+}
 # QEMU: the one scripts/build-qemu.sh builds (its SD controller offers DMA) if it is there, else Homebrew's.
 if [ -z "${QEMU:-}" ]; then
   if [ -x "$RPX_ROOT/deps/qemu-src/build/qemu-system-aarch64" ]; then

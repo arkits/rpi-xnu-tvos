@@ -7,5 +7,5 @@ OUT=${1:-$HERE/../../build/userland/libtvpi.dylib}
 mkdir -p "$(dirname "$OUT")"
 xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -dynamiclib -fobjc-arc -Os -Wall -Wextra \
   -framework Foundation -framework IOSurface -install_name /usr/local/lib/libtvpi.dylib -o "$OUT" "$HERE/libtvpi.m"
-codesign -f -s - "$OUT" 2>/dev/null
+msg=$(codesign -f -s - "$OUT" 2>&1) || { printf '%s\n' "$msg" >&2; exit 1; }
 echo "built $OUT"

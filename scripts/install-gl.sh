@@ -10,7 +10,7 @@ source "$(dirname "$0")/env.sh"
 T=${1:?usage: install-gl.sh ROOT|IMAGE}
 U=$RPX_ROOT/build/userland
 "$RPX_ROOT/userland/libtvpi/build.sh" "$U/libtvpi.dylib" >/dev/null
-[ -f "$U/libOSMesa.8.dylib" ] && "$RPX_ROOT/userland/eagl/build.sh" "$U/libtvpi-gl.dylib" >/dev/null 2>&1
+if [ -f "$U/libOSMesa.8.dylib" ]; then quiet "$RPX_ROOT/userland/eagl/build.sh" "$U/libtvpi-gl.dylib"; fi
 for f in libOSMesa.8.dylib tvpi-gltest libtvpi.dylib libtvpi-gl.dylib; do
   [ -f "$U/$f" ] || { echo "missing $U/$f: run scripts/build-mesa.sh" >&2; exit 1; }
 done
