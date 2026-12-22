@@ -167,6 +167,7 @@ static long eagl_missing(void *context, unsigned offset);
 #define EAGL_GEN_DECLARATIONS
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
+#include "boxes.h"
 #include "glprof.h"         /* tvpi: glprof=1 */
 
 static void
@@ -244,6 +245,9 @@ struct image {
 	bool invert, drawn;
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
+	bool displayed;                 /* its frames are copied into the display's surface (tvpi_gl_copy_surface()), */
+	bool owed;                      /* ... so the last one was not copied into its own (surface_settle()), */
+	unsigned unshown;               /* ... and how many ends of a frame ago it was last copied into the display's */
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
@@ -483,6 +487,9 @@ eagl_leave(struct eagl *e, unsigned offset)
 	}
 }
 
+/* tvpi: before a call that draws and that nothing here follows (mkeagl.py: `untracked`). */
+static void eagl_untracked(struct eagl *e, unsigned offset);
+
 /* An entry the library has no function for: say so, once an entry. */
 static long
 eagl_missing(void *context, unsigned offset)
@@ -605,6 +612,59 @@ summary(struct eagl *e)
 
 /* ---- IOSurfaces ----------------------------------------------------------------------------------- */
 
+/*
+ * tvpi: the display's surfaces (tvpi_gl_copy_surface()), and what of the window server's picture each has not got yet:
+ * CoreAnimation draws only what has changed, so only that is copied. Every draw into the picture adds the box it is
+ * held to (tight_draw()); whatever has no box adds all of it. Boot-arg gldamage=0: all of it, every time.
+ */
+#define DISPLAY_TEXTURES 4
+static struct display_texture {
+	struct eagl *e;
+	IOSurfaceRef surface;
+	GLuint texture;
+	GLuint from;                    /* the picture it was last given (its texture), */
+	bool all;                       /* ... of which it lacks everything, */
+	struct boxes lacks;             /* ... or these boxes (tiles of the texture) */
+} display_textures[DISPLAY_TEXTURES];
+static unsigned display_next;
+static int damage_on = 1;
+static int damage_check;                /* boot-arg gldamage=check: every copy compared with the whole picture (slow) */
+static int damage_forgets;              /* boot-arg gldamage=checkbad: draws are not noted, which the check must find */
+static int mirror_always;               /* boot-arg glmirror=1: every frame into CoreAnimation's own surface as well */
+static uint64_t display_pixels, display_whole, display_boxes;
+#define UNSHOWN_MOST    8       /* (CoreAnimation flushes more than once for a frame of the display's) */
+static unsigned mirrors_unshown, mirrors_new, unshown_most;     /* why mirrors_made were made */
+static unsigned mirrors_made, mirrors_left, damage_checked, damage_wrong;
+
+/* Drawn into this picture: here (x, y, width, height; NULL: anywhere). */
+static void
+damage(GLuint texture, const GLint *box)
+{
+	if (damage_forgets && box != NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < DISPLAY_TEXTURES; i++) {
+		struct display_texture *d = &display_textures[i];
+
+		if (d->surface == NULL || d->from != texture || d->all) {
+			continue;
+		}
+		if (box == NULL) {
+			d->all = true;
+		} else if (box[2] > 0 && box[3] > 0) {
+			boxes_add(&d->lacks, box[0], box[1], box[0] + box[2], box[1] + box[3]);
+		}
+	}
+}
+
+static void
+damage_all_displays(void)
+{
+	for (unsigned i = 0; i < DISPLAY_TEXTURES; i++) {
+		display_textures[i].all = true;
+	}
+}
+
 static struct image *
 image_of(struct eagl *e, GLuint texture)
 {
@@ -644,6 +704,7 @@ image_forget(struct eagl *e, GLuint texture)
 {
 	struct image *image = image_of(e, texture);
 
+	damage(texture, NULL);          /* (the name may come back as another picture's) */
 	if (image != NULL) {
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
@@ -797,6 +858,22 @@ surface_changed(struct eagl *e, struct image *image)
 	return true;
 }
 
+/* Somebody is about to read this surface's memory: a frame that was left out of it goes in now. */
+static void target_to_surface(struct eagl *e, struct image *image);
+static void
+surface_settle(struct eagl *e, IOSurfaceRef surface)
+{
+	for (unsigned i = 0; i < e->image_count; i++) {
+		struct image *image = &e->images[i];
+
+		if (image->surface == surface && image->owed) {
+			image->owed = image->displayed = false;
+			target_to_surface(e, image);
+			glFlush();
+		}
+	}
+}
+
 /* Fill a texture, which is bound, from its IOSurface, unless it is the surface. */
 static void
 surface_to_texture(struct eagl *e, struct image *image)
@@ -812,6 +889,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 	if (image->shared) {
 		return;
 	}
+	surface_settle(e, surface);
+	damage(image->texture, NULL);
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
 		say("hakios-gl: an IOSurface cannot be locked\n");
 		return;
@@ -888,6 +967,9 @@ target_to_surface(struct eagl *e, struct image *image)
 	image->drawn = false;
 	if (image->mirror != 0) {
 		GLint read = 0, draw = 0;
+
+		image->owed = false;
+		mirrors_made++;
 
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -1163,7 +1245,28 @@ frame_end(struct eagl *e, bool finished)
 	clear_now(e);
 	before = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
+		struct image *image = &e->images[i];
+
+		if (image->target && image->drawn && image->mirror != 0 && image->displayed && image->unshown < UNSHOWN_MOST && !mirror_always) {
+			/*
+			 * tvpi: a picture whose frames go into the display's surface straight from the texture. Nobody reads its
+			 * own surface then, so 8 MB a frame are not copied there: only when somebody does (surface_settle()), or
+			 * when nothing of it has gone to the display for UNSHOWN_MOST ends of a frame (unshown).
+			 */
+			image->drawn = false;
+			image->owed = true;
+			image->unshown++;
+			unshown_most = image->unshown > unshown_most ? image->unshown : unshown_most;
+			mirrors_left++;
+			if (IOSurfaceLock(image->surface, kIOSurfaceLockAvoidSync, NULL) == 0) {        /* (its seed) */
+				IOSurfaceUnlock(image->surface, kIOSurfaceLockAvoidSync, NULL);
+			}
+			continue;
+		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
+			mirrors_unshown += image->displayed;
+			mirrors_new += !image->displayed;
+			image->displayed = false;
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
 			in_place++;
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
@@ -1260,6 +1363,13 @@ frame_end(struct eagl *e, bool finished)
 		    "%llu had\n", e->frames - 599, e->frames, sums, sum_bytes >> 20, sum_us, sums_changed);
 		say("hakios-gl: frames %u-%u: %u frames into the display by the GPU (%u of them before the frame's end), %u refused\n",
 		    e->frames - 599, e->frames, tvpi_gl_copies, tvpi_gl_copies_before_end, tvpi_gl_copies_refused);
+		say("hakios-gl: frames %u-%u: %llu.%llu of %llu.%llu megapixels copied for the display in %llu boxes; %u frames copied into "
+		    "CoreAnimation's own surface (%u not shown for %u flushes, %u new), %u not (at most %u flushes for one shown); "
+		    "%u copies checked, %u wrong\n", e->frames - 599, e->frames,
+		    display_pixels / 1000000, display_pixels / 100000 % 10, display_whole / 1000000, display_whole / 100000 % 10, display_boxes,
+		    mirrors_made, mirrors_unshown, UNSHOWN_MOST, mirrors_new, mirrors_left, unshown_most, damage_checked, damage_wrong);
+		display_pixels = display_whole = display_boxes = 0;
+		mirrors_made = mirrors_left = mirrors_unshown = mirrors_new = unshown_most = 0;
 		tvpi_gl_copies = tvpi_gl_copies_before_end = tvpi_gl_copies_refused = 0;
 		sums = sum_bytes = sum_us = sums_changed = 0;
 	}
@@ -1843,6 +1953,20 @@ drawing(struct eagl *e)
 	}
 }
 
+static void
+eagl_untracked(struct eagl *e, unsigned offset)
+{
+	if (slot_calls[offset / 8] == 1) {
+		say("hakios-gl: %s is called, which is not followed: all of the picture counts as changed\n", eagl_slot_name(offset));
+	}
+	clear_now(e);
+	drawing(e);
+	if (e->colour != 0) {
+		tight_lost(e, e->colour);
+	}
+	damage_all_displays();
+}
+
 /* ---- the entries written by hand ---------------------------------------------------------------- */
 
 static void
@@ -1896,6 +2020,7 @@ my_glClear(void *context, GLbitfield mask)
 		tight_clear(e);
 		if (e->unclear & GL_COLOR_BUFFER_BIT) {
 			pass_box(e->unclear_boxed ? e->unclear_box : NULL);
+			damage(e->colour, e->unclear_boxed ? e->unclear_box : NULL);
 		}
 	} else {
 		pass_box(NULL);
@@ -3265,6 +3390,7 @@ group_programs(struct eagl *e)
 static void
 group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 {
+	damage(texture, NULL);
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static const GLfloat corners[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
 	GLint view[4], box[4], width = 0, height = 0, enabled[3];
@@ -3792,6 +3918,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	}
 	bounded = tight_draw(e, mode, 0, NULL, first, count, scissor);
 	pass_box(bounded ? scissor : NULL);
+	damage(e->colour, bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
 	} else if (group_draw_begin(e, enabled)) {
@@ -3846,6 +3973,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	}
 	bounded = tight_draw(e, mode, type, indices, 0, count, scissor);
 	pass_box(bounded ? scissor : NULL);
+	damage(e->colour, bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
 	} else if (group_draw_begin(e, enabled)) {
@@ -4065,6 +4193,7 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		damage(e->bound[e->unit], NULL);
 		tight_lost(e, e->bound[e->unit]);
 	}
 	if (target == GL_TEXTURE_2D && e->unit < 8 && e->groups != NULL) {
@@ -4088,6 +4217,7 @@ my_glCopyTexSubImage2D(void *context, GLenum target, GLint level, GLint x0, GLin
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		damage(e->bound[e->unit], NULL);
 		tight_lost(e, e->bound[e->unit]);
 	}
 	if (e->groups != NULL) {
@@ -4197,6 +4327,7 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 		(void)glGetError();             /* so that what is left behind is this call's own */
 	}
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		damage(e->bound[e->unit], NULL);
 		tight_lost(e, e->bound[e->unit]);
 	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
@@ -4934,6 +5065,10 @@ install(void)
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		share_textures = strstr(arguments, "glshare=1") != NULL;
+		damage_on = strstr(arguments, "gldamage=0") == NULL;
+		damage_check = strstr(arguments, "gldamage=check") != NULL;
+		damage_forgets = strstr(arguments, "gldamage=checkbad") != NULL;
+		mirror_always = strstr(arguments, "glmirror=1") != NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
@@ -4999,13 +5134,75 @@ install(void)
  * waits: the display's driver waits for the last GPU job that names a surface before it shows it.
  * False: not a frame of ours, or not one this can copy; the caller copies it.
  */
-#define DISPLAY_TEXTURES 4
-static struct display_texture {
-	struct eagl *e;
-	IOSurfaceRef surface;
-	GLuint texture;
-} display_textures[DISPLAY_TEXTURES];
-static unsigned display_next;
+/* The copy of the box, from the picture into the display's; the framebuffers bound are bound again by the caller. */
+static void
+display_blit(struct eagl *e, struct image *image, GLuint to, const GLint box[4])
+{
+	const GLint h = image->height;
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);
+	glBlitFramebuffer(box[0], box[1], box[2], box[3], box[0], image->invert ? h - box[1] : box[1], box[2],
+	    image->invert ? h - box[3] : box[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+/* gldamage=check: is what the display has now the whole picture? (Both read back: only for a test.) */
+static void
+display_check(struct eagl *e, struct image *image, GLuint to, const struct boxes *lacks)
+{
+	size_t row = (size_t)image->width, size = row * (size_t)image->height * 4;
+	uint32_t *want = malloc(size), *have = malloc(size);
+
+	if (want != NULL && have != NULL) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+		glReadPixels(0, 0, image->width, image->height, GL_BGRA, GL_UNSIGNED_BYTE, want);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);
+		glReadPixels(0, 0, image->width, image->height, GL_BGRA, GL_UNSIGNED_BYTE, have);
+		damage_checked++;
+		size_t wrong = 0, wx = 0, wy = 0;
+		for (size_t y = 0; y < (size_t)image->height; y++) {
+			size_t from = image->invert ? (size_t)image->height - 1 - y : y;
+
+			if (memcmp(want + from * row, have + y * row, row * 4) != 0) {
+				for (size_t x = 0; x < row; x++) {
+					if (want[from * row + x] != have[y * row + x] && wrong++ == 0) {
+						wx = x, wy = y;
+					}
+				}
+			}
+		}
+		if (wrong != 0) {
+			damage_wrong++;
+		}
+		{
+			for (unsigned i = 0; i < lacks->count; i++) {
+				say("hakios-gl:   copied %d,%d to %d,%d\n", lacks->box[i][0], lacks->box[i][1], lacks->box[i][2], lacks->box[i][3]);
+			}
+			say("hakios-gl: display check %u: %u boxes: %zu pixels wrong (the first at %zu,%zu); %u copies wrong so far\n",
+			    damage_checked, lacks->count, wrong, wx, wy, damage_wrong);
+		}
+	}
+	free(want);
+	free(have);
+}
+
+/* Not by the GPU: the caller copies from the picture's own memory, which must have the frame. */
+static bool
+display_refused(struct eagl *e, IOSurfaceRef from)
+{
+	tvpi_gl_copies_refused++;
+	damage_all_displays();
+	if (e == NULL) {
+		mirror_always = 1;      /* (not the thread that draws: nothing can be made good here, but no more is left out) */
+	} else if (from != NULL) {
+		surface_settle(e, from);
+	}
+	return false;
+}
+
 unsigned tvpi_gl_copies, tvpi_gl_copies_refused, tvpi_gl_copies_before_end;
 
 __attribute__((visibility("default"))) bool
@@ -5015,14 +5212,14 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 	struct image *image = NULL;
 	struct display_texture *d = NULL;
 	GLint read = 0, draw = 0, bound = 0;
+	struct boxes lacks = { 0 };
 	GLboolean scissor;
 
 	if (e == NULL || from == NULL || to == NULL || !blit_targets || !share_surfaces) {
-		tvpi_gl_copies_refused++;
-		return false;
+		return display_refused(e, from);
 	}
 	for (unsigned i = 0; i < e->image_count; i++) {
-		if (e->images[i].surface == from && e->images[i].target && e->images[i].mirror != 0) {
+		if (e->images[i].surface == from && e->images[i].target && (e->images[i].mirror != 0 || damage_check)) {
 			image = &e->images[i];
 			break;
 		}
@@ -5030,8 +5227,7 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 	if (image == NULL || IOSurfaceGetWidth(to) != (size_t)image->width || IOSurfaceGetHeight(to) != (size_t)image->height ||
 	    IOSurfaceGetPixelFormat(to) != IOSurfaceGetPixelFormat(from) || IOSurfaceGetBytesPerElement(to) != 4 ||
 	    IOSurfaceGetPlaneCount(to) != 0) {
-		tvpi_gl_copies_refused++;
-		return false;
+		return display_refused(e, from);
 	}
 	for (unsigned i = 0; i < DISPLAY_TEXTURES; i++) {
 		if (display_textures[i].e == e && display_textures[i].surface == to) {
@@ -5052,19 +5248,49 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
 		glGenTextures(1, &d->texture);
 		glBindTexture(GL_TEXTURE_2D, d->texture);
-		if (!hakios_gl_surface_texture(e->gl, IOSurfaceGetID(to))) {
+		if (image->mirror == 0) {
+			/* (gldamage=check with a library that cannot draw into a surface: a texture stands in for it) */
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA, image->width, image->height, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+		} else if (!hakios_gl_surface_texture(e->gl, IOSurfaceGetID(to))) {
 			glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
 			glDeleteTextures(1, &d->texture);
 			d->e = NULL;
-			tvpi_gl_copies_refused++;
-			return false;
+			return display_refused(e, from);
 		}
 		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
 		d->e = e;
 		d->surface = (IOSurfaceRef)CFRetain(to);
+		d->all = true;
+	}
+	if (d->from != image->texture) {
+		d->from = image->texture;
+		d->all = true;
 	}
 	tvpi_gl_copies_before_end += image->drawn;     /* (frame_end() has not copied the frame into `from` yet) */
 	clear_now(e);
+	{
+		/*
+		 * What it lacks, to whole tiles of the V3D (64 x 64 for these pixels; in the texture's rows, and in the
+		 * display's too if the picture is not upside down): then Mesa copies tile by tile (v3d_tlb_blit).
+		 */
+		const GLint w = image->width, h = image->height;
+
+		if (d->all || !damage_on || shown_texture != 0) {
+			lacks.count = 1;
+			lacks.box[0][0] = lacks.box[0][1] = 0, lacks.box[0][2] = w, lacks.box[0][3] = h;
+		} else {
+			lacks = d->lacks;
+			for (unsigned i = 0; i < lacks.count; i++) {
+				lacks.box[i][2] = lacks.box[i][2] > w ? w : lacks.box[i][2];
+				lacks.box[i][3] = lacks.box[i][3] > h ? h : lacks.box[i][3];
+			}
+		}
+		d->all = false;
+		d->lacks.count = 0;
+		display_whole += (uint64_t)w * (uint64_t)h;
+	}
+	image->displayed = true;
+	image->unshown = 0;
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
 	scissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -5075,16 +5301,26 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 	if (e->writer == 0) {
 		glGenFramebuffers(1, &e->writer);
 	}
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
-	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
-	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->texture, 0);
-	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
-	    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	for (unsigned i = 0; i < lacks.count; i++) {
+		const GLint *box = lacks.box[i];
+
+		if (box[2] > box[0] && box[3] > box[1]) {
+			display_pixels += (uint64_t)box_pixels(box);
+			display_boxes++;
+			display_blit(e, image, d->texture, box);
+		}
+	}
+	if (damage_check) {
+		display_check(e, image, d->texture, &lacks);
+	}
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 	if (scissor) {
 		glEnable(GL_SCISSOR_TEST);
+	}
+	if (image->mirror == 0) {
+		tvpi_gl_copies_refused++;       /* (the stand-in: the frame itself is the caller's to copy) */
+		return false;
 	}
 	/* out to the kernel now (Mesa may hold a job back), without waiting for the GPU (see frame_end()) */
 	GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);

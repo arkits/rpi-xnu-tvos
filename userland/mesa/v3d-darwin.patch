@@ -124,6 +124,30 @@ index ae827d9..f8b316b 100644
          job->submit.flags = 0;
          if (job->tmu_dirty_rcl && screen->has_cache_flush)
                  job->submit.flags |= DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index bf31ecf..b0d82f8 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -985,13 +985,12 @@ cache_hash(const void *_key, uint32_t key_size)
+ {
+         const struct v3d_cache_key *key = (struct v3d_cache_key *) _key;
+ 
+-        struct mesa_sha1 ctx;
+-        unsigned char sha1[20];
+-        _mesa_sha1_init(&ctx);
+-        _mesa_sha1_update(&ctx, key->key, key_size);
+-        _mesa_sha1_update(&ctx, key->sha1, 20);
+-        _mesa_sha1_final(&ctx, sha1);
+-        return _mesa_hash_data(sha1, 20);
++        /* tvpi: this runs for each shader of each draw whose state changed: a
++         * hash of the key's bytes does (cache_compare() has the last word), a
++         * SHA-1 of them took 3% of the window server's GL time on the Pi.
++         */
++        return _mesa_hash_data_with_seed(key->key, key_size,
++                                         _mesa_hash_data(key->sha1, 20));
+ }
+ 
+ static inline bool
 diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
 index 5abd6ee..527d29e 100644
 --- a/src/gallium/drivers/v3d/v3d_screen.c

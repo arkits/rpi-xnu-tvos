@@ -7,6 +7,7 @@
 #   WSGL=0          as it was: CoreAnimation's software renderer (for a picture to compare with).
 #   WSGL=force      v3d without the look at what it draws first (which QEMU's model fails).
 #   WSGL_MOVES=N    then N more moves, a key every WSGL_MOVE_S (0.5) seconds: frame rates while moving.
+#   WSGL_KEYS="..." then these keys (QEMU's names), one every WSGL_KEY_S (20) seconds.
 #   WSGL_NET=1      the Pi's Ethernet (QEMU's GENET model) on QEMU's user network, so tvOS reaches the internet.
 #   WSGL_SWITCH=1   then the key G on the serial console: backboardd again, without OpenGL ES (switched.png).
 # Results: build/qemu-wsgl/{serial.log,home.png,later.png}
@@ -14,7 +15,7 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 img=${1:-$RPX_ROOT/build/usb-only/pi4-tvos-usb.img}
 how=${WSGL:-software}
-out=$RPX_ROOT/build/qemu-wsgl
+out=${WSGL_OUT:-$RPX_ROOT/build/qemu-wsgl}      # WSGL_OUT: another place, for runs side by side
 mkdir -p "$out"; rm -f "$out"/serial.log "$out"/*.ppm "$out"/*.png "$out"/m.sock "$out"/serial.sock
 [ -s "$img" ] || { echo "Missing disk image: $img" >&2; exit 1; }
 mkfile -n 4k "$out/empty.img"
@@ -52,6 +53,9 @@ for ((i = 0; i < ${WSGL_MOVES:-0}; i++)); do
   [ $((i % 2)) = 0 ] && mon 'sendkey left' || mon 'sendkey right'
   sleep ${WSGL_MOVE_S:-0.5}
 done
+# WSGL_KEYS="home down ret": then these keys, one every WSGL_KEY_S (20) seconds, and a picture (keys.png)
+for k in ${WSGL_KEYS:-}; do mon "sendkey $k"; sleep "${WSGL_KEY_S:-20}"; done
+[ -z "${WSGL_KEYS:-}" ] || shot keys
 if [ -n "${WSGL_SWITCH:-}" ]; then
   # the key G on the serial console: backboardd starts again without OpenGL ES (libtvpi), and the Home screen comes back
   # (the kernel stops telling of each new surface after the first ones: the ports HeadBoard makes for its pictures are counted)

@@ -1317,7 +1317,8 @@ configd_publish_en0(int tries_left)
 
 /*
  * The GPU's test (userland/mesa/gltest: OpenGL ES through Mesa, on the Pi 4's V3D if the kernel offers it), started
- * once after each boot if it is installed (it writes to the console). configd is only where it is started from:
+ * once after each boot with the boot-arg gltest=1 (it writes to the console; it takes the GPU for seconds, just when the
+ * Home screen comes up, so not without). configd is only where it is started from:
  * a daemon that libtvpi is in and that starts early. Its TVPI_GL_* variables go to the test (boot-arg
  * exec_env=configd:TVPI_GL_SOFTWARE=1 has it draw in software).
  */
@@ -1339,7 +1340,11 @@ gl_test_start(void)
 	pid_t pid = 0;
 	int fd, error;
 
-	if (access(test, X_OK) != 0) {
+	char args[1024] = "";
+	size_t args_size = sizeof(args) - 1;
+
+	(void)sysctlbyname("kern.bootargs", args, &args_size, NULL, 0);
+	if (strstr(args, "gltest=1") == NULL || access(test, X_OK) != 0) {
 		return;
 	}
 	/* (once: configd may be started more than once in a boot) */

@@ -62,6 +62,8 @@ cat > "$VOL/config.txt" <<EOF
 # rpi-xnu: XNU (and tvOS) on a Raspberry Pi 4. See README.txt.
 [pi4]
 arm_64bit=1
+# the highest processor clock the board is made for (1800 MHz on later Pi 4Bs, 1500 on others)
+arm_boost=1
 # loader-console.img: a shell on the serial port, nothing else needed.
 # loader-tvos.img: tvOS, with its root on an SD card in the Pi's slot (README.txt).
 # For CPU 0 only choose loader-console-1cpu.img or loader-tvos-1cpu.img.

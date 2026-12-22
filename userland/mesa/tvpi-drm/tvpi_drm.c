@@ -542,7 +542,8 @@ drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file)
 		errno = error;
 		return -1;
 	}
-	int file = open("/dev/null", O_RDWR | O_CLOEXEC);
+	/* (a number of its own for the "file"; a copy of the one there is, which costs no look at a path) */
+	int file = fcntl(connection_fd, F_DUPFD_CLOEXEC, 3);
 	if (file < 0) {
 		return -1;
 	}

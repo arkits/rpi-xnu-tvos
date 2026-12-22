@@ -1168,11 +1168,35 @@ database's lock). eagl now sets `MESA_DISK_CACHE_MULTI_FILE=1` before Mesa start
 QEMU never showed it (its disk is fast): there the database's frames went from 43 profile lines to none, and the
 Home screen came up as before. `glenv=MESA_DISK_CACHE_MULTI_FILE=0` for the database again.
 
-**Not done yet: the second GPU copy.** eagl still copies each frame from its texture into CoreAnimation's own
-surface at the frame's end (`target_to_surface`, the "mirror"), and the display copy above comes after that every
-time (`hakios-gl: frames A-B: N frames into the display by the GPU (0 of them before the frame's end)`). If nothing
-reads that surface's memory, this copy is 8 MB of the V3D's memory bandwidth a frame for nothing. To skip it, the copy
-would have to wait until something asks for the surface. Look at the Pi's V3D time per frame before trying it.
+**One copy a frame, of what changed.** On the Pi (22 Dec), in the busiest 10 s, full-screen lists took 2.0 of the V3D's
+3.7 s of rendering: 552 of them for 236 frames shown, most of them two copies a frame. The first was eagl's "mirror",
+the frame into CoreAnimation's own surface; the second goes from there to the display.
+- The mirror is left out for a picture that goes to the display by the GPU. Its own surface is filled only when
+  something reads it (`surface_settle()`), or after 8 flushes in a row with nothing shown. CoreAnimation flushes up to
+  4 times for a frame, so a limit of one flush saved nothing. `glmirror=1`: always, as before.
+- Each display surface keeps up to four boxes of what it lacks (`damage()`, `userland/eagl/boxes.h`, tested by
+  `scripts/test-boxes.sh`), and only those are copied, in whole tiles. In practice it
+  is one box: CoreAnimation redraws one rectangle around all that changed, on the Home screen often most of it. `gldamage=0`: all
+  of it. A GL call that draws and is not followed (`untracked` in `mkeagl.py`) makes everything count as changed.
+- `gldamage=check` reads both pictures back after every copy and compares them (use it with `WSGL=software`: QEMU's
+  V3D draws nothing). `gldamage=checkbad` forgets the draws, and the check must then report wrong pixels.
+- QEMU, 22 Dec: frames copied into CoreAnimation's own surface went from about 250 in 600 frames to none after the first
+  600; the display copy is 55-70% of the pixels on the Home screen and 28% in Settings. 62 of 62 copies right to the
+  pixel in Settings (`WSGL_KEYS`), 48 of them partial; `checkbad` found 5 of 7 wrong. How much faster the Pi is with it
+  is not measured yet.
+
+**Smaller things from the same run.** Mesa hashed a SHA-1 for each shader lookup of a draw (now a plain hash), and
+opened `/dev/null` for each fence (now a duplicate descriptor). The self-test `tvpi-gltest` took 1.9 s of GPU time while
+the Home screen was in use: it runs only with `gltest=1`. `arm_boost=1` is in the Pi's `config.txt`; the kernel sets the
+ARM clock to whatever maximum the firmware gives.
+
+**Writes wait in memory** (`bsd/dev/arm/bcm_usb_queue.h`). The stick needs about 45 ms for a small write, and tvOS makes
+thousands: reads waited behind them, and Settings took 20 s to open. Writes now go into a 256 MB queue, in order,
+flushes included, and are written when the screen has been still for 5 s and nothing was read for 2 s, when they are
+3 minutes old, or when the queue is 3/4 full. A power cut loses the newest writes; what is on the stick is always an
+earlier consistent state (fsck clean after a cut with 4,838 writes queued). The log says `everything is on the stick`
+when it is safe to pull the power. `usbqueue=0`: no queue. With a stick as slow in QEMU (`usbslow_us=45000`), the Home
+screen came after 394 s instead of 556.
 
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O

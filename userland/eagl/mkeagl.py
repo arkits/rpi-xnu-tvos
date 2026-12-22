@@ -48,6 +48,11 @@ for command in ET.parse(xml_path).getroot().iter('command'):
 exported = set(open(exported_path).read().split())
 by_hand = set(re.findall(r'^my_(gl\w+)\(', open(source_path).read(), re.M))
 
+# What draws, or changes a texture, without a function written by hand that notes where: eagl_untracked() then takes it
+# that all of every picture may have changed.
+untracked = re.compile(r'gl(BlitFramebuffer|CopyTexImage|CopyImage|DrawRange|MultiDraw|Draw\w*(Instanced|Indirect|BaseVertex)|'
+                       r'ClearBuffer|ResolveMultisample|CopyTexSubImage3D|Tex(Sub)?Image3D|FramebufferTextureLayer)')
+
 def trace_format(ctype):
     if '*' in ctype or ctype in ('GLsync', 'GLeglImageOES', 'GLDEBUGPROC', 'GLDEBUGPROCKHR'):
         return '%p'
@@ -119,6 +124,8 @@ for offset, name, kind, function in entries:
         args = ', '.join(p[1] for p in params)
         emit('static %s\nslot_%04x(void *context%s)\n{' % (ret, offset, ''.join(', %s %s' % p for p in params)))
         emit('\tEAGL_ENTER(context, %#x);' % offset)
+        if untracked.match(name):
+            emit('\teagl_untracked(context, %#x);' % offset)
         emit('\tif (eagl_tracing) {\n\t\teagl_trace("%s(%s)\\n"%s);' % (name, ', '.join(trace_format(p[0]) for p in params),
              ''.join(', ' + trace_value(p) for p in params)))
         vector = re.match(r'glUniform(Matrix)?([1-4])fv$', name)

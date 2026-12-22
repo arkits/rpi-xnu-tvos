@@ -22,6 +22,9 @@ mkdir "$work/fat"
 diskutil mount -mountPoint "$work/fat" "${disk}s1"
 cp -X "$work/obj/loader.img" "$work/fat/loader-usb.img"
 sed -i '' 's/^kernel=.*/kernel=loader-usb.img/; /# loader-tvos.img/d; /# For CPU 0 only/d' "$work/fat/config.txt"
+# (a boot image made before make-pi4-usb.sh had it)
+grep -q '^arm_boost=' "$work/fat/config.txt" || sed -i '' 's/^arm_64bit=1$/&\
+arm_boost=1/' "$work/fat/config.txt"
 cat > "$work/fat/README.txt" <<'TXT'
 Pi 4B 4 GB, tvOS 26.4, experimental USB boot
 Use a single USB 3 flash drive in a blue port. Leave the SD slot empty.
