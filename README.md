@@ -74,8 +74,7 @@ on a real Pi yet.
 
 **Debug** (`userland/debug`, DebugTV): system, sensors (SoC temperature, clock, throttling), buttons, screen patterns
 and a frame-rate test, processors and memory, network, sound, video decoders and WebKit, game controllers. The board's
-sensors need the kernel's `kern.tvpi_board` sysctl, for now on its own branch of arkits/xnu
-(`tvpi-board-sysctl`, one commit on `rpi4-tvos`); the values here are QEMU's.
+sensors need the kernel's `kern.tvpi_board` sysctl; the values here are QEMU's.
 
 ![Debug: sensors](docs/tvos-debug-sensors.png)
 ![Debug: the button test](docs/tvos-debug-buttons.png)
