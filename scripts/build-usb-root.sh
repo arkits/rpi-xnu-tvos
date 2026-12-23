@@ -25,6 +25,10 @@ sed -i '' 's/^kernel=.*/kernel=loader-usb.img/; /# loader-tvos.img/d; /# For CPU
 # (a boot image made before make-pi4-usb.sh had it)
 grep -q '^arm_boost=' "$work/fat/config.txt" || sed -i '' 's/^arm_64bit=1$/&\
 arm_boost=1/' "$work/fat/config.txt"
+# (nor the 1080p screen, in three pages, that the kernel flips between)
+sed -i '' 's/^hdmi_mode=4$/hdmi_mode=16/' "$work/fat/config.txt"
+grep -q '^max_framebuffer_height=' "$work/fat/config.txt" || sed -i '' 's/^hdmi_mode=16$/&\
+max_framebuffer_height=3240/' "$work/fat/config.txt"
 cat > "$work/fat/README.txt" <<'TXT'
 Pi 4B 4 GB, tvOS 26.4, experimental USB boot
 Use a single USB 3 flash drive in a blue port. Leave the SD slot empty.
@@ -35,7 +39,7 @@ TXT
 diskutil unmount "${disk}s1"
 diskutil mount readOnly -mountPoint "$work/fat" "${disk}s1"
 cmp "$work/obj/loader.img" "$work/fat/loader-usb.img"
-grep -qx 'kernel=loader-usb.img' "$work/fat/config.txt"
+for line in kernel=loader-usb.img arm_boost=1 max_framebuffer_height=3240; do grep -qx "$line" "$work/fat/config.txt"; done
 diskutil unmount "${disk}s1"
 hdiutil detach "$disk"
 disk=
