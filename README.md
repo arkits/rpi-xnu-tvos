@@ -19,12 +19,12 @@ As of 24 December 2026, on a 4 GB Pi 4B and in QEMU's `raspi4b` machine:
 | Boot to the Home screen | ✅ about 30 s after the kernel starts | ✅ 94 s with HVF | firmware, loader and tvOS on [one USB 3 stick](docs/TVOS-BRINGUP.md#22-a-real-raspberry-pi-4) |
 | Graphics | ✅ OpenGL ES on the V3D, 1080p | ✅ on the processor | [our kernel driver and Mesa](docs/TVOS-BRINGUP.md#25-the-pi-4s-gpu); no Metal |
 | Speed | 🟡 Home about 53 fps, Settings 23-36 | ✅ 57-60 fps with HVF | the goal is a steady 60 |
-| Input | ✅ USB keyboard, 2.4 GHz remote, serial | ✅ serial, USB keyboard | [as a remote](docs/TVOS-BRINGUP.md#15-input-the-serial-console-as-a-keyboard); typing text is in progress |
+| Input | ✅ USB keyboard, 2.4 GHz remote, serial | ✅ serial, USB keyboard | [as a remote](docs/TVOS-BRINGUP.md#15-input-the-serial-console-as-a-keyboard), and for [typing](docs/TVOS-BRINGUP.md#a-usb-keyboard) in our apps (typing: only tested in QEMU) |
 | Ethernet | ✅ gigabit, DHCP | ✅ | [GENET driver](docs/TVOS-BRINGUP.md#26-ethernet-genet-on-the-pi-4) |
 | Apple's apps | 🟡 Settings opens | 🟡 Settings, Photos, Fitness and Computers open | [the store apps](docs/TVOS-BRINGUP.md#23-the-home-screen-apps) wait for FairPlay |
 | Our apps | not tested yet, except Hello | ✅ | [below](#our-apps) |
 | Video | not tested yet | 🟡 H.264, decoded on the processor | no HEVC, VP9 or AV1 |
-| Sound | ❌ in progress | ❌ in progress | over HDMI |
+| Sound | not tested yet | ✅ | [over HDMI](docs/TVOS-BRINGUP.md#27-sound-over-hdmi), 48 kHz stereo |
 | Wi-Fi, Bluetooth, App Store | ❌ | ❌ | |
 
 ## Our apps

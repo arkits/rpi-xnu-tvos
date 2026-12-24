@@ -23,10 +23,10 @@ Pi yet.
 
 ## Limits
 
-- **No sound.** The port has no sound output yet: films are silent and music doesn't play.
+- **Sound** comes out of HDMI. It was tested in QEMU with the Files app, not yet on a Pi. The volume is the TV's.
 - **Only H.264 plays**, decoded by the processor. The server converts everything else, and anything larger than the
   height in Settings, so it has to be allowed to transcode.
-- **Text goes in on a keyboard on the screen.** Letters from a real keyboard don't reach apps yet.
+- **Text goes in on a keyboard on the screen,** with the arrows or by typing on a USB keyboard.
 - By default a Jellyfin server keeps no position for anything under 5 minutes.
 
 The sign-in's token is kept in the keychain or, if that refuses, in the app's preferences, which anybody with the drive

@@ -1,7 +1,6 @@
 /*
- * What FilesTV and JellyTV share: an on-screen keyboard (a keyboard's letters don't reach apps on this port: libtvpi
- * makes remote buttons of some and drops the rest), a sign-in form, a view that hands on the remote's presses, and a
- * place for a password or token.
+ * What FilesTV and JellyTV share: an on-screen keyboard that a real one types into as well, a sign-in form, a view that
+ * hands on the remote's presses, and a place for a password or token.
  */
 #import <UIKit/UIKit.h>
 

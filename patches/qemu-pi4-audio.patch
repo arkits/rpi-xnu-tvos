@@ -1,0 +1,222 @@
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -223,6 +223,94 @@
+     timer_mod(rpx_hvs.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+ }
+ 
++/*
++ * rpi-xnu: the sound part of HDMI 0 (Linux's drivers/gpu/drm/vc4/vc4_hdmi.c and vc4_hdmi_regs.h): the registers keep
++ * what is written, the packet RAM's status follows its configuration, and the words written to the sound FIFO (MAI_DATA)
++ * are taken at the rate MAI_SMP asks for. The DMA model (hw/dma/bcm2835_dma.c) asks how many fit. RPX_HDMI_AUDIO=FILE:
++ * those words, IEC 60958 subframes, go to that file (tools/hdmi-audio/check.py reads it).
++ */
++#define RPX_HDMI_BASE       0xfef00000
++#define RPX_HDMI_SIZE       0x21000
++#define RPX_RAM_PACKET_CONFIG 0x7bc
++#define RPX_RAM_PACKET_STATUS 0x7c4
++#define RPX_MAI_CTL         0x20010
++#define RPX_MAI_DATA        0x2001c
++#define RPX_MAI_SMP         0x20020
++#define RPX_MAI_FIFO        64
++
++static struct {
++    MemoryRegion mr, bus;
++    uint32_t regs[RPX_HDMI_SIZE / 4];
++    int64_t since;              /* when the FIFO began to be emptied */
++    uint64_t words;             /* put in since then */
++    FILE *file;
++} rpx_hdmi;
++
++uint32_t rpx_hdmi_audio_room(void);
++uint32_t rpx_hdmi_audio_room(void)
++{
++    uint32_t smp = rpx_hdmi.regs[RPX_MAI_SMP / 4], n = smp >> 8, m = (smp & 0xff) + 1;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t due;
++
++    if (n == 0 || !(rpx_hdmi.regs[RPX_MAI_CTL / 4] & 8)) {
++        rpx_hdmi.since = now;   /* not enabled: it fills up and stays full */
++        rpx_hdmi.words = MIN(rpx_hdmi.words, RPX_MAI_FIFO);
++        return RPX_MAI_FIFO - rpx_hdmi.words;
++    }
++    due = (uint64_t)((double)(now - rpx_hdmi.since) / 1e9 * 108e6 * m / n * 2) + RPX_MAI_FIFO;
++    return due > rpx_hdmi.words ? due - rpx_hdmi.words : 0;
++}
++
++static uint64_t rpx_hdmi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    if (addr == RPX_RAM_PACKET_STATUS) {
++        return rpx_hdmi.regs[RPX_RAM_PACKET_CONFIG / 4] & 0xffff;
++    }
++    return rpx_hdmi.regs[addr / 4];
++}
++
++static void rpx_hdmi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    if (addr == RPX_MAI_DATA) {
++        uint32_t word = cpu_to_le32((uint32_t)value);
++
++        rpx_hdmi.words++;
++        if (rpx_hdmi.file) {
++            fwrite(&word, 4, 1, rpx_hdmi.file);
++        }
++        return;
++    }
++    if (addr == RPX_MAI_CTL && (value & 0x201)) {
++        rpx_hdmi.words = 0;     /* reset, flush */
++        value &= ~0x207;
++    }
++    rpx_hdmi.regs[addr / 4] = (uint32_t)value;
++}
++
++static const MemoryRegionOps rpx_hdmi_ops = {
++    .read = rpx_hdmi_read,
++    .write = rpx_hdmi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void rpx_hdmi_init(MemoryRegion *gpu_bus)
++{
++    if (getenv("RPX_HDMI_AUDIO")) {
++        rpx_hdmi.file = fopen(getenv("RPX_HDMI_AUDIO"), "wb");
++    }
++    /* as the firmware leaves it in HDMI mode (RPX_HDMI_DVI=1: as for a DVI screen) */
++    rpx_hdmi.regs[RPX_RAM_PACKET_CONFIG / 4] = getenv("RPX_HDMI_DVI") ? 0 : 0x10000 | 4;
++    rpx_hdmi.regs[0x7e0 / 4] = getenv("RPX_HDMI_DVI") ? 0 : 1;          /* the scheduler: HDMI */
++    rpx_hdmi.regs[0xf04 / 4] = 0x10;                                     /* the PHY's random numbers are off */
++    memory_region_init_io(&rpx_hdmi.mr, NULL, &rpx_hdmi_ops, NULL, "rpx-hdmi", RPX_HDMI_SIZE);
++    memory_region_add_subregion_overlap(get_system_memory(), RPX_HDMI_BASE, &rpx_hdmi.mr, 10);
++    memory_region_init_alias(&rpx_hdmi.bus, NULL, "rpx-hdmi-bus", &rpx_hdmi.mr, 0, RPX_HDMI_SIZE);
++    memory_region_add_subregion_overlap(gpu_bus, 0x7e000000 + (RPX_HDMI_BASE & 0xffffff), &rpx_hdmi.bus, 10);
++}
++
+ static void raspi4b_machine_init(MachineState *machine)
+ {
+     Raspi4bMachineState *s = RASPI4B_MACHINE(machine);
+@@ -264,6 +352,7 @@
+      * firmware writes for its framebuffer, and the plane's address latched at each refresh (rpx_hvs_* above).
+      */
+     rpx_hvs_init(&soc->peripherals.parent_obj.fb);
++    rpx_hdmi_init(&soc->peripherals.parent_obj.gpu_bus_mr);
+ 
+     /*
+      * rpi-xnu: RPX_GENET=1 puts the Pi 4's own Ethernet at 0xfd580000: GENET v5 and its BCM54213PE PHY
+--- a/hw/dma/bcm2835_dma.c
++++ b/hw/dma/bcm2835_dma.c
+@@ -12,6 +12,7 @@
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ 
+ /* DMA CS Control and Status bits */
+ #define BCM2708_DMA_ACTIVE      (1 << 0)
+@@ -52,6 +53,66 @@
+ #define BCM2708_DMA_ENABLE      0xff0 /* Global enable bits for each channel */
+ 
+ #define BCM2708_DMA_CS_RW_MASK  0x30ff0001 /* All RW bits in DMA_CS */
++
++/*
++ * rpi-xnu: the DREQ of HDMI 0's sound FIFO (10; the model is in hw/arm/raspi4b.c). Without it a chain of control blocks
++ * that plays for ever would be an endless loop. How many words the FIFO takes now:
++ */
++#define RPX_DREQ_HDMI0          10
++uint32_t rpx_hdmi_audio_room(void);
++
++typedef struct {
++    BCM2835DMAState *s;
++    unsigned c;
++} RpxPace;
++
++static bool rpx_is_paced(uint32_t ti)
++{
++    return (ti & BCM2708_DMA_D_DREQ) && ((ti >> 16) & 31) == RPX_DREQ_HDMI0;
++}
++
++static void rpx_paced_run(void *opaque)
++{
++    RpxPace *pace = opaque;
++    BCM2835DMAState *s = pace->s;
++    unsigned c = pace->c;
++    BCM2835DMAChan *ch = &s->chan[c];
++
++    while ((ch->cs & BCM2708_DMA_ACTIVE) && ch->conblk_ad != 0) {
++        uint32_t room = UINT32_MAX;
++
++        if (!ch->loaded) {
++            ch->ti = ldl_le_phys(&s->dma_as, ch->conblk_ad);
++            ch->source_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 4);
++            ch->dest_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 8);
++            ch->txfr_len = ldl_le_phys(&s->dma_as, ch->conblk_ad + 12);
++            ch->nextconbk = ldl_le_phys(&s->dma_as, ch->conblk_ad + 20);
++            ch->loaded = true;
++        }
++        if (rpx_is_paced(ch->ti)) {
++            room = rpx_hdmi_audio_room();
++        }
++        for (; ch->txfr_len >= 4 && room != 0; ch->txfr_len -= 4, room--) {
++            stl_le_phys(&s->dma_as, ch->dest_ad, ldl_le_phys(&s->dma_as, ch->source_ad));
++            ch->source_ad += ch->ti & BCM2708_DMA_S_INC ? 4 : 0;
++            ch->dest_ad += ch->ti & BCM2708_DMA_D_INC ? 4 : 0;
++        }
++        if (ch->txfr_len >= 4) {
++            timer_mod(ch->pace, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 250 * SCALE_US);
++            return;
++        }
++        ch->cs |= BCM2708_DMA_END;
++        if (ch->ti & BCM2708_DMA_INT_EN) {
++            ch->cs |= BCM2708_DMA_INT;
++            s->int_status |= (1 << c);
++            qemu_set_irq(ch->irq, 1);
++        }
++        ch->conblk_ad = ch->nextconbk;
++        ch->loaded = false;
++    }
++    ch->cs &= ~BCM2708_DMA_ACTIVE;
++    ch->cs |= BCM2708_DMA_ISPAUSED;
++}
+ 
+ static void bcm2835_dma_update(BCM2835DMAState *s, unsigned c)
+ {
+@@ -63,6 +124,18 @@
+         return;
+     }
+ 
++    if (ch->conblk_ad != 0 && (ch->loaded || rpx_is_paced(ldl_le_phys(&s->dma_as, ch->conblk_ad)))) {
++        if (ch->pace == NULL) {
++            RpxPace *pace = g_new0(RpxPace, 1);
++
++            pace->s = s;
++            pace->c = c;
++            ch->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, rpx_paced_run, pace);
++        }
++        timer_mod(ch->pace, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        return;
++    }
++
+     while ((s->enable & (1 << c)) && (ch->conblk_ad != 0)) {
+         /* CB fetch */
+         ch->ti = ldl_le_phys(&s->dma_as, ch->conblk_ad);
+@@ -159,6 +232,7 @@
+ {
+     ch->cs = 0;
+     ch->conblk_ad = 0;
++    ch->loaded = false;
+ }
+ 
+ static uint64_t bcm2835_dma_read(BCM2835DMAState *s, hwaddr offset,
+--- a/include/hw/dma/bcm2835_dma.h
++++ b/include/hw/dma/bcm2835_dma.h
+@@ -23,6 +23,10 @@
+     uint32_t debug;
+ 
+     qemu_irq irq;
++
++    /* rpi-xnu: a transfer paced by a device's DREQ, which can stop in the middle of a control block */
++    void *pace;                 /* QEMUTimer */
++    bool loaded;                /* the registers hold the control block at conblk_ad, as far as it got */
+ } BCM2835DMAChan;
+ 
+ #define TYPE_BCM2835_DMA "bcm2835-dma"

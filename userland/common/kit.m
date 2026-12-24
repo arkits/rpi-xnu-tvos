@@ -79,6 +79,7 @@ static NSString *const key_pages[] = {
 @property (nonatomic, copy) void (^done)(NSString *);
 @property (nonatomic) NSMutableString *text;
 @property (nonatomic) BOOL secure, reveal;
+@property (nonatomic) BOOL typing;      /* the last key was a real keyboard's letter: Return is Done, not the key in focus */
 @property (nonatomic) UILabel *shown;
 @property (nonatomic) NSMutableArray<UIButton *> *keys;
 @property (nonatomic) UIButton *shift, *symbols, *show;
@@ -191,9 +192,38 @@ static NSString *const key_pages[] = {
 
 - (void)finish { [self close:self.text]; }
 
+/* A real keyboard: its letters are typed, Backspace deletes, and Return after them is Done. */
+- (BOOL)keyed:(UIPress *)press
+{
+	UIKeyboardHIDUsage code = press.key.keyCode;
+	NSString *s = press.key.characters;
+	if (!press.key || (press.key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl))) {
+		return NO;
+	}
+	if (code == UIKeyboardHIDUsageKeyboardDeleteOrBackspace) {
+		[self rub];
+	} else if (code == UIKeyboardHIDUsageKeyboardReturnOrEnter) {
+		if (self.typing) {
+			[self finish];
+		}
+		return self.typing;
+	} else if (((code >= UIKeyboardHIDUsageKeyboardA && code <= UIKeyboardHIDUsageKeyboard0) ||
+	    (code >= UIKeyboardHIDUsageKeyboardSpacebar && code <= UIKeyboardHIDUsageKeyboardSlash) ||
+	    (code >= UIKeyboardHIDUsageKeypadSlash && code <= UIKeyboardHIDUsageKeypadPeriod)) && s.length &&
+	    [s characterAtIndex:0] >= ' ') {
+		[self.text appendString:s];
+		[self update];
+	} else {
+		self.typing = NO;
+		return NO;
+	}
+	self.typing = YES;
+	return YES;
+}
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
 {
-	if (press_type(presses.anyObject) != UIPressTypeMenu) {
+	if (press_type(presses.anyObject) != UIPressTypeMenu && ![self keyed:presses.anyObject]) {
 		[super pressesBegan:presses withEvent:event];
 	}
 }

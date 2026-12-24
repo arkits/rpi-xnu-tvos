@@ -94,6 +94,11 @@ main(void)
 	uint8_t shift_a[9] = {2, 0x02, 0, 0x04}, home[4] = {1, 0x23, 0x02, 0}, boot[8];
 	CHECK(uh_report(&l, &s, shift_a, 9, boot) && boot[0] == 2 && boot[2] == 4);
 	CHECK(uh_report(&l, &s, home, 4, boot) && boot[2] == 4 && boot[3] == 0x4a);
+	/* the same as keys going down and up: Left Shift, a and the real consumer usage */
+	uint32_t down[18];
+	CHECK(uh_down(&s, down) == 3 && down[0] == 0x700e1 && down[1] == 0x70004 && down[2] == 0xc0223);
+	uint8_t volume[4] = {1, 0xe9, 0, 0};    /* not a key of the serial console's, but it has a usage */
+	CHECK(uh_report(&l, &s, volume, 4, boot) && boot[3] == 0 && uh_down(&s, down) == 3 && down[2] == 0xc00e9);
 	uint8_t rollover[9] = {2, 0, 0, 1, 1, 1, 1, 1, 1};
 	CHECK(!uh_report(&l, &s, rollover, 9, boot));
 

@@ -17,7 +17,7 @@ box: a steady 60 frames a second, sound, text from a keyboard, and video.
 | 4. tvOS's interface | done | PineBoard, the Home screen, Settings, input, all 11 apps of the IPSW listed, five apps of ours |
 | 5. A real Pi 4 | done | boots from a USB 3 stick; USB keyboards and remotes, Ethernet |
 | 6. The GPU | works, being made faster | a kernel driver for the V3D, Mesa, and tvOS's window server on OpenGL ES |
-| 7. A usable TV box | in progress | sound, typing, video: section 2 |
+| 7. A usable TV box | in progress | sound and typing work in QEMU; video: section 2 |
 
 Measured on a 4 GB Pi 4B on 23 and 24 December:
 
@@ -32,8 +32,9 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 
 **Now**
 
-- **Sound over HDMI.** A driver for the Pi's HDMI audio and a plug-in for tvOS's audio server.
-- **Typing with a USB keyboard.** Its arrows and Return already work as a remote; its letters should reach text fields.
+- **Sound over HDMI, on the Pi.** The driver, the plug-in for tvOS's audio server and the 24 MHz clock it needs work in QEMU
+  (section 27 of the notebook). What a real TV makes of it is the next test.
+- **Typing with a USB keyboard, on the Pi.** Works in QEMU, in our apps.
 - **A steady 60 frames a second.** What is left, by what it costs:
   - about five frames a second take 40-65 ms;
   - the GPU makes about 11 passes for a frame, and loading and storing tiles between them is half of its time;

@@ -345,7 +345,7 @@ clock_text(double s)
 
 - (void)ended
 {
-	/* with no sound output (the port has none yet) the system runs through something with only sound at once */
+	/* with no sound output (hdmiaudio=0, or a DVI screen) the system runs through something with only sound at once */
 	BOOL ran = self.began && CACurrentMediaTime() - self.began < MIN(3, self.length / 2);
 	NSLog(@"player: at the end%s", ran ? ", at once" : "");
 	if (self.artwork && ran && !AVAudioSession.sharedInstance.currentRoute.outputs.count) {

@@ -29,6 +29,9 @@ arm_boost=1/' "$work/fat/config.txt"
 sed -i '' 's/^hdmi_mode=4$/hdmi_mode=16/' "$work/fat/config.txt"
 grep -q '^max_framebuffer_height=' "$work/fat/config.txt" || sed -i '' 's/^hdmi_mode=16$/&\
 max_framebuffer_height=3240/' "$work/fat/config.txt"
+# HDMI with sound, never DVI, whatever the screen says of itself
+grep -q '^hdmi_drive=' "$work/fat/config.txt" || sed -i '' 's/^hdmi_mode=16$/&\
+hdmi_drive=2/' "$work/fat/config.txt"
 cat > "$work/fat/README.txt" <<'TXT'
 Pi 4B 4 GB, tvOS 26.4, experimental USB boot
 Use a single USB 3 flash drive in a blue port. Leave the SD slot empty.
@@ -39,7 +42,7 @@ TXT
 diskutil unmount "${disk}s1"
 diskutil mount readOnly -mountPoint "$work/fat" "${disk}s1"
 cmp "$work/obj/loader.img" "$work/fat/loader-usb.img"
-for line in kernel=loader-usb.img arm_boost=1 max_framebuffer_height=3240; do grep -qx "$line" "$work/fat/config.txt"; done
+for line in kernel=loader-usb.img arm_boost=1 max_framebuffer_height=3240 hdmi_drive=2; do grep -qx "$line" "$work/fat/config.txt"; done
 diskutil unmount "${disk}s1"
 hdiutil detach "$disk"
 disk=

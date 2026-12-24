@@ -85,6 +85,8 @@ display_auto_detect=0
 hdmi_force_hotplug=1
 hdmi_group=1
 hdmi_mode=16
+# HDMI with sound, never DVI, whatever the screen says of itself
+hdmi_drive=2
 disable_overscan=1
 max_framebuffer_height=3240
 # For 3840x2160 at 60 Hz (a screen and a cable that can do it: the firmware's scaler stretches the same

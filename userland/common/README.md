@@ -40,7 +40,7 @@ that the image scripts install.
 
 ## Why not the system's own
 
-- **Keyboard:** letters from a real keyboard don't reach apps on this port yet.
+- **Keyboard:** ours also takes a real keyboard's letters. The system's own text fields weren't tried.
 - **Player:** AVKit's expects a remote's touch surface. Seek with a tolerance of zero: any other stops
   `mediaplaybackd` in a file with a sound track.
 - **Buttons:** the system's keep an old picture of what is behind them, or are white on white. Use `plain_button()`.

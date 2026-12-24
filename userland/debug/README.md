@@ -12,7 +12,7 @@ is on the right and is refreshed every second.
 | Sensors | SoC temperature, clock and throttling | loads every processor, or stops |
 | CPU & Memory | processors and memory | the same |
 | Network | interfaces and addresses | tests DNS, HTTPS and the download speed |
-| Sound | the audio route | plays a tone (silent: the port has no sound output yet) |
+| Sound | the audio route | plays a tone of 440 Hz for 2 seconds |
 | Video & Web | video decoders and WebKit | |
 | Controllers | game controllers | |
 | Buttons | | starts the test: every press, how long it was, its HID usage |
@@ -25,7 +25,7 @@ caption. The motion pattern counts the app's display ticks; the window server ma
 
 - The sensors come from the kernel's `kern.tvpi_board` sysctl. A kernel without it: the page says so. In QEMU the values
   are the emulator's.
-- Every press is a tap of about 30 ms, because libtvpi sends keys that way. An app never sees one held.
+- A key from the serial console is a tap of about 30 ms. A USB keyboard's keys are held as long as you hold them.
 
 ## Build and install
 

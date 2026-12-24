@@ -4,7 +4,7 @@
  * tvOS has WebKit, but not in its SDK: the framework is loaded by path and the few classes used are declared here.
  * The page gives its television interface only to browsers of televisions, by User-Agent. A web view takes no
  * remote on tvOS, so each press becomes the keyboard event the page listens for. Menu is the page's Back;
- * pressed three times quickly, it leaves the app (or held, which the port's keys can't be: libtvpi sends taps).
+ * pressed three times quickly, or held for a second, it leaves the app.
  *
  * tvOS's WebKit is built without Media Source Extensions, so YouTube's player falls back to its plain MP4 file: H.264 of
  * 640x360 with AAC, which Apple's software decoder plays (the Pi's own video decoder has no driver here).

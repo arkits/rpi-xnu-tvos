@@ -1,0 +1,105 @@
+--- a/hw/intc/bcm2836_control.c
++++ b/hw/intc/bcm2836_control.c
+@@ -24,6 +24,12 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ 
++/* rpi-xnu: the rate of the cores' counters is the crystal's (the Pi 4's: 54 MHz) times the prescaler / 2^31 */
++#define REG_PRESCALER           0x08
++#define CRYSTAL_HZ              54000000
++void rpx_gt_scale(uint64_t hz);
++static uint32_t rpx_prescaler = 0x80000000;
++
+ #define REG_GPU_ROUTE           0x0c
+ #define REG_LOCALTIMERROUTING   0x24
+ #define REG_LOCALTIMERCONTROL   0x34
+@@ -254,6 +260,9 @@
+ {
+     BCM2836ControlState *s = opaque;
+ 
++    if (offset == REG_PRESCALER) {
++        return rpx_prescaler;
++    }
+     if (offset == REG_GPU_ROUTE) {
+         assert(s->route_gpu_fiq < BCM2836_NCORES
+                && s->route_gpu_irq < BCM2836_NCORES);
+@@ -286,6 +295,11 @@
+ {
+     BCM2836ControlState *s = opaque;
+ 
++    if (offset == REG_PRESCALER) {
++        rpx_prescaler = val;
++        rpx_gt_scale(MAX((CRYSTAL_HZ * (uint64_t)rpx_prescaler + (1u << 30)) >> 31, 1));
++        return;
++    }
+     if (offset == REG_GPU_ROUTE) {
+         s->route_gpu_irq = val & 0x3;
+         s->route_gpu_fiq = (val >> 2) & 0x3;
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1170,6 +1170,11 @@
+ 
+     /* Generic timer counter frequency, in Hz */
+     uint64_t gt_cntfrq_hz;
++    /*
++     * rpi-xnu: the counter's rate behind the BCM2711's prescaler, if it was set (0: not), and the count and the time when
++     * it was. CNTFRQ_EL0 is only a number that the firmware wrote: it stays.
++     */
++    uint64_t gt_scaled_hz, gt_scaled_from, gt_scaled_since;
+ };
+ 
+ typedef struct ARMCPUInfo {
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1355,6 +1355,11 @@
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
++    if (cpu->gt_scaled_hz) {
++        return cpu->gt_scaled_from +
++            muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - cpu->gt_scaled_since,
++                     cpu->gt_scaled_hz, NANOSECONDS_PER_SECOND);
++    }
+     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
+ }
+ 
+@@ -1548,6 +1553,13 @@
+          */
+         if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
++        } else if (cpu->gt_scaled_hz) {
++            uint64_t left = nexttick > cpu->gt_scaled_from ? nexttick - cpu->gt_scaled_from : 0;
++
++            /* (a year is far enough, and does not overflow) */
++            left = MIN(left, cpu->gt_scaled_hz * 31536000);
++            timer_mod_ns(cpu->gt_timer[timeridx], cpu->gt_scaled_since +
++                         muldiv64_round_up(left, NANOSECONDS_PER_SECOND, cpu->gt_scaled_hz));
+         } else {
+             timer_mod(cpu->gt_timer[timeridx], nexttick);
+         }
+@@ -1561,6 +1573,25 @@
+     gt_update_irq(cpu, timeridx);
+ }
+ 
++/* rpi-xnu: the BCM2711's prescaler (hw/intc/bcm2836_control.c) changes the rate of every core's counter. */
++void rpx_gt_scale(uint64_t hz);
++void rpx_gt_scale(uint64_t hz)
++{
++    CPUState *cs;
++
++    CPU_FOREACH(cs) {
++        ARMCPU *cpu = ARM_CPU(cs);
++        uint64_t count = gt_get_countervalue(&cpu->env);
++
++        cpu->gt_scaled_since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        cpu->gt_scaled_from = count;
++        cpu->gt_scaled_hz = hz;
++        for (int i = 0; i < NUM_GTIMERS; i++) {
++            gt_recalc_timer(cpu, i);
++        }
++    }
++}
++
+ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
+                            int timeridx)
+ {

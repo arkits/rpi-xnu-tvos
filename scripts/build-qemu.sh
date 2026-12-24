@@ -10,6 +10,9 @@
 # framebuffer, and the plane's address latched at each refresh and shown, so that the kernel's HVS scanout can be tested.
 # patches/qemu-pi4-genet.patch: the Pi 4's Ethernet, GENET v5 and its BCM54213PE PHY, at 0xfd580000 in place of the
 # virtio-net slot when RPX_GENET=1 (with -nic user), for the kernel's bcm_genet.c and scripts/test-ethernet.sh.
+# patches/qemu-pi4-audio.patch: HDMI 0's registers and its sound FIFO, filled by the DMA controller at 48 kHz; with
+# RPX_HDMI_AUDIO=FILE what arrives there goes to that file, for scripts/test-sound.sh.
+# patches/qemu-pi4-timebase.patch: the prescaler before the cores' counter, with which the loader makes it run at 24 MHz.
 # patches/qemu-dma-check.patch: for tools/cachecheck: a plugin hears of every device's reads and writes of RAM, and of a
 # page's memory type; and DC by address faults on an address that is not mapped, as the hardware's does.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
@@ -44,6 +47,12 @@ if ! grep -q rpi-xnu "$D/qemu-$V/target/arm/hvf/hvf.c"; then
 fi
 if ! grep -q tvpi_dma_hook "$D/qemu-$V/system/physmem.c"; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-dma-check.patch"
+fi
+if ! grep -q RPX_HDMI_AUDIO "$D/qemu-$V/hw/arm/raspi4b.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-audio.patch"
+fi
+if ! grep -q rpx_gt_scale "$D/qemu-$V/hw/intc/bcm2836_control.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-timebase.patch"
 fi
 mkdir -p "$D/build"; cd "$D/build"
 # --disable-pvg: apple-gfx does not build with the macOS 27 SDK (PGTask_t is obsoleted), and raspi4b has no use for it

@@ -110,6 +110,11 @@ elif [ -d "$HAL/HAL/BTAudioHALPlugin.driver" ]; then
   mkdir -p "$HAL/HAL.disabled"; mv "$HAL/HAL/BTAudioHALPlugin.driver" "$HAL/HAL.disabled/"
 fi
 
+# The HDMI sound (userland/audio; /dev/tvpi-audio in the kernel)
+"$RPX_ROOT/userland/audio/build.sh" "$RPX_ROOT/build/userland/TvpiAudio.driver" >/dev/null
+rm -rf "$HAL/HAL/TvpiAudio.driver"; cp -RX "$RPX_ROOT/build/userland/TvpiAudio.driver" "$HAL/HAL/"
+(cd "$R" && find System/Library/Audio/Plug-Ins/HAL/TvpiAudio.driver) | while read -r f; do own 0 0 "$f"; done
+
 refresh_tvos_app_list "$R"   # LaunchServices' database, if it is without some of the apps
 
 # Files macOS leaves on a volume it mounted

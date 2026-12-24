@@ -15,7 +15,7 @@ changes all of that, or forgets the server. "Save without connecting" is for one
 | Text | plain text, Markdown, logs, subtitles, source files and the like |
 | PDF | yes |
 | Video | MP4, M4V and MOV with H.264 |
-| Sound | recognised, but music doesn't play until the port has a sound output |
+| Sound | MP3, M4A, WAV and others that tvOS plays |
 | WebM, MKV, AVI and others | no: tvOS has no decoder for them |
 
 ## Keys
@@ -33,8 +33,8 @@ changes all of that, or forgets the server. "Save without connecting" is for one
 
 ## Limits
 
-- **No sound.** The port has no sound output yet, so video is silent.
-- **Text goes in on a keyboard on the screen.** Letters from a real keyboard don't reach apps yet.
+- **Sound** comes out of HDMI. It was tested in QEMU, not yet on a Pi. The volume is the TV's.
+- **Text goes in on a keyboard on the screen,** with the arrows or by typing on a USB keyboard.
 - The password is kept in the keychain or, if that refuses, in the app's preferences, which anybody with the drive can read.
 
 ## Build and install

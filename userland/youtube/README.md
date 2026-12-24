@@ -6,7 +6,6 @@
 
 **Most videos don't play.** Browsing works, but 4 of the 5 videos tried said "This video format is not supported". tvOS's
 WebKit is built without Media Source, so YouTube can only send a plain 640x360 H.264 MP4, and has one for few videos.
-There is no sound either: the port has no sound output yet.
 
 ## Keys
 

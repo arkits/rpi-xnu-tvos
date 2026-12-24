@@ -35,6 +35,7 @@
  * the function expected there. Each hook logs what it did on stderr, which the job sends to the
  * console.
  */
+#include <stdatomic.h>
 #import <Foundation/Foundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
@@ -444,7 +445,8 @@ window_server_fixes(void)
  *
  *   arrows (ESC [ A-D)  up down right left        Return / Enter   select
  *   Escape, Backspace   Menu (back)                space            play/pause
- *   h                   TV / Home                  m                Menu, the remote's button
+ *   h                   Home (Escape, held)        m                Menu, the remote's button
+ *   t                   the remote's TV button (the Apple TV app)
  */
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -591,21 +593,48 @@ static IOHIDServiceClientRef keyboard, consumer;
 static unsigned keys_sent;
 
 static void
+key_event(IOHIDServiceClientRef service, uint32_t page, uint32_t usage, bool down)
+{
+	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER; /* the serial console's thread and the USB keyboard's */
+	IOHIDEventRef event = hid_keyboard_event(NULL, mach_absolute_time(), page, usage, down, 0);
+
+	if (event != NULL) {
+		pthread_mutex_lock(&one);
+		hid_service_dispatch(service, event);
+		pthread_mutex_unlock(&one);
+		CFRelease(event);
+	}
+}
+
+static void
 press(IOHIDServiceClientRef service, uint32_t page, uint32_t usage, const char *what)
 {
 	for (int down = 1; down >= 0; down--) {
-		IOHIDEventRef event = hid_keyboard_event(NULL, mach_absolute_time(), page, usage, (Boolean)down, 0);
-
-		if (event != NULL) {
-			hid_service_dispatch(service, event);
-			CFRelease(event);
-		}
+		key_event(service, page, usage, down);
 		if (down) {
 			usleep(30000);
 		}
 	}
 	if (keys_sent++ < 200) {
 		fprintf(stderr, "libtvpi: input: %s\n", what);
+	}
+}
+
+/*
+ * Home: tvOS has no key for it (a remote's TV button opens the Apple TV app); holding Back is what goes there from
+ * anywhere. The key's own length does not matter.
+ */
+static void
+go_home(void)
+{
+	static atomic_bool held;
+
+	if (!atomic_exchange(&held, true)) {
+		key_event(keyboard, PAGE_KEYBOARD, 0x29, true);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{
+			key_event(keyboard, PAGE_KEYBOARD, 0x29, false);
+			atomic_store(&held, false);
+		});
 	}
 }
 
@@ -627,7 +656,8 @@ console_key(unsigned char c, bool escape)
 	case 0x1b: case 0x7f: case 0x08: press(keyboard, PAGE_KEYBOARD, 0x29, "menu (escape)"); return;
 	case ' ': press(consumer, PAGE_CONSUMER, 0xcd, "play/pause"); return;
 	case 'm': press(consumer, PAGE_CONSUMER, 0x40, "menu (remote)"); return;
-	case 'h': press(consumer, PAGE_CONSUMER, 0x223, "home"); return;
+	case 'h': go_home(); return;
+	case 't': press(consumer, PAGE_CONSUMER, 0x60, "TV button"); return;
 	case 'w': press(keyboard, PAGE_KEYBOARD, 0x52, "up"); return;
 	case 's': press(keyboard, PAGE_KEYBOARD, 0x51, "down"); return;
 	case 'd': press(keyboard, PAGE_KEYBOARD, 0x4f, "right"); return;
@@ -676,6 +706,86 @@ next_byte(int device, bool quick)
 	return buffer[used++];
 }
 
+/*
+ * A USB keyboard or remote (/dev/tvpi-hid, bsd/dev/arm/tvpi_keys.c): each key going down and up, passed on as it is, so
+ * that letters type, Shift shifts and a key can be held. Only the keys that tvOS has another button for are changed:
+ *
+ *   Home                    Escape, held           Menu key (Application)      Menu, the remote's button
+ *   a remote's Back         Escape: Menu (back)    a remote's arrows and OK    the keyboard's
+ */
+static bool
+usb_key(uint32_t *page, uint32_t *usage, bool down)
+{
+	if ((*page == PAGE_KEYBOARD && *usage == 0x4a) || (*page == PAGE_CONSUMER && *usage == 0x223)) {
+		if (down) {
+			go_home();
+		}
+		return false;
+	}
+	if (*page == PAGE_KEYBOARD) {
+		switch (*usage) {
+		case 0x65: *page = PAGE_CONSUMER; *usage = 0x40; break;
+		case 0x58: *usage = 0x28; break;        /* keypad Enter */
+		case 0x66: return false;                /* Power */
+		}
+		return true;
+	}
+	if (*page != PAGE_CONSUMER) {
+		return false;
+	}
+	switch (*usage) {
+	case 0x224: *page = PAGE_KEYBOARD; *usage = 0x29; return true;
+	case 0x41: *page = PAGE_KEYBOARD; *usage = 0x28; return true;
+	case 0x42: *page = PAGE_KEYBOARD; *usage = 0x52; return true;
+	case 0x43: *page = PAGE_KEYBOARD; *usage = 0x51; return true;
+	case 0x44: *page = PAGE_KEYBOARD; *usage = 0x50; return true;
+	case 0x45: *page = PAGE_KEYBOARD; *usage = 0x4f; return true;
+	case 0xb0: *usage = 0xcd; return true;  /* Play: the remote's Play/Pause */
+	case 0x40: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xcd: case 0xe2: case 0xe9: case 0xea:
+		return true;
+	default:
+		return false;                   /* sleep, power, a PC's launch keys */
+	}
+}
+
+static void *
+usb_keys_thread(__unused void *arg)
+{
+	struct {
+		uint16_t page, usage;
+		uint32_t down;
+	} event;
+	int device;
+
+	pthread_setname_np("libtvpi USB keys");
+	while ((device = open("/dev/tvpi-hid", O_RDONLY | O_CLOEXEC)) < 0) {
+		if (errno != EBUSY && errno != EINTR) {
+			fprintf(stderr, "libtvpi: input: /dev/tvpi-hid: %s: a USB keyboard comes as the serial console\n", strerror(errno));
+			return NULL;
+		}
+		sleep(1);
+	}
+	for (;;) {
+		ssize_t n = read(device, &event, sizeof(event));
+
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n != sizeof(event)) {
+			break;
+		}
+		uint32_t page = event.page, usage = event.usage;
+
+		/* (which key is not logged: it may be a password's) */
+		if (usb_key(&page, &usage, event.down != 0)) {
+			key_event(page == PAGE_CONSUMER ? consumer : keyboard, page, usage, event.down != 0);
+		}
+	}
+	fprintf(stderr, "libtvpi: input: /dev/tvpi-hid: closed\n");
+	close(device);
+	return NULL;
+}
+
 static void *
 console_keys_thread(__unused void *arg)
 {
@@ -700,6 +810,10 @@ console_keys_thread(__unused void *arg)
 	consumer = make_key_service(client, "libtvpi serial remote", PAGE_CONSUMER, USAGE_CONSUMER_CONTROL);
 	if (consumer == NULL) {
 		consumer = keyboard;
+	}
+	pthread_t usb;
+	if (pthread_create(&usb, NULL, usb_keys_thread, NULL) == 0) {
+		pthread_detach(usb);
 	}
 	while ((device = open("/dev/tvpi-keys", O_RDONLY | O_CLOEXEC)) < 0) {
 		if (errno != EBUSY && errno != EINTR) {
@@ -982,12 +1096,34 @@ update_not_supported_but_facetime(id self, SEL selector)
 	}
 }
 
+/*
+ * The screen saver starts after five minutes without a key. It cannot draw anything here (Aerial's films come from Apple,
+ * and its views want Metal), so the picture went black, and keys did not bring it back: the saver never finishes appearing,
+ * and PineBoard waits for that before it takes it away. So it is set to never start, unless a time was chosen in
+ * Settings. 0 is what TVServices itself gives where a profile forbids the screen saver.
+ */
+static void
+no_screen_saver(void)
+{
+	CFStringRef domain = CFSTR("com.apple.TVScreenSaver"), key = CFSTR("ActivationDelay");
+	CFPropertyListRef chosen = CFPreferencesCopyAppValue(key, domain);
+
+	if (chosen != NULL) {
+		CFRelease(chosen);
+		return;
+	}
+	CFPreferencesSetAppValue(key, (__bridge CFNumberRef)@0, domain);
+	fprintf(stderr, "libtvpi: PineBoard: the screen saver is set to never start%s\n",
+	    CFPreferencesAppSynchronize(domain) ? "" : " (NOT saved)");
+}
+
 static int
 pineboard_fixes(void)
 {
 	Class policy_class = objc_getClass("PBAppInfoPolicy");
 	Method ns = policy_class ? class_getInstanceMethod(policy_class, sel_registerName("_queue_updateNotSupportedApplications")) : NULL;
 
+	no_screen_saver();
 	if (ns != NULL && orig_update_not_supported == NULL) {
 		orig_update_not_supported = (void *)method_setImplementation(ns, (IMP)update_not_supported_but_facetime);
 	}

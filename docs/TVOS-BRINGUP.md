@@ -337,7 +337,8 @@ go from there to tvOS's HID event system in three steps:
    (page 0xc, usage 1). This is HakiOS's method (`userland/src/inject.c`): a service made while the event
    server is still starting may never be opened, so it is made again until `DeviceOpenedByEventSystem` is
    set on it.
-3. **Keys to events.** Each key is sent as a down then an up `IOHIDEventCreateKeyboardEvent`, 30 ms apart.
+3. **Keys to events.** Each key from the serial console is sent as a down then an up `IOHIDEventCreateKeyboardEvent`, 30 ms
+   apart.
    tvOS handles a keyboard the way it handles a Bluetooth one:
 
    | Typed | HID usage | tvOS |
@@ -346,7 +347,8 @@ go from there to tvOS's HID event system in three steps:
    | Return | keyboard 0x28 | select |
    | Escape, Backspace | keyboard 0x29 | Menu (back) |
    | `m` | consumer 0x40 | the remote's Menu |
-   | `h` | consumer 0x223 (AC Home) | Home |
+   | `h` | keyboard 0x29, held for 1.2 s | Home, from anywhere |
+   | `t` | consumer 0x60 | the remote's TV button |
    | space | consumer 0xcd | play/pause |
 
 `scripts/qemu-run.sh` now attaches the serial port to a socket, `build/qemu/serial.sock`, and keeps
@@ -355,8 +357,30 @@ interactively with `nc -U build/qemu/serial.sock`.
 
 Checked on QEMU: Right moved the focus from Photos to Settings (`docs/tvos-input-focus-settings.png`),
 Return opened Settings (`docs/tvos-settings.png`), Down moved down its list, and Escape went back to the Home
-screen. Pressing keys also resets PineBoard's idle timers, so the screen saver and sleep (sections 12 and 14)
-only come after real idle time.
+screen. Pressing keys also resets PineBoard's idle timers.
+
+### A USB keyboard
+
+A USB keyboard's keys don't go through the serial console's bytes. The kernel's driver (`bcm_usb_kbd.h`, `bcm_usb_hid.h`) puts each
+change of a key into `/dev/tvpi-hid` as a record of page, usage and down or up, and libtvpi's second thread sends it on as the
+same HID event. So tvOS sees real keys: letters with Shift, keys that are held, two at once. It repeats a held arrow by itself.
+
+- Letters reach apps as `UIPress.key`; the keyboard of our apps (`userland/common/kit.m`) types with them. Return after typing is
+  Done; after an arrow it presses the key on the screen.
+- Escape is Menu; held for a second it goes to the Home screen. The Home key does that at once, and so does AC Home (0x223)
+  of an air-mouse remote. tvOS takes 0x223 itself only as Back.
+- Keypad Enter is Return, the Menu key the remote's Menu. Power does nothing.
+- While nobody reads `/dev/tvpi-hid` (an old libtvpi, the console system), the keys arrive as serial bytes, as before.
+
+Typed keys are never logged: they may be a password. `scripts/test-usb-keyboard.sh` also unplugs the keyboard and plugs it in again.
+
+### The screen saver
+
+After five minutes without a key the picture went black and no key brought it back. That wasn't sleep: it was the screen saver
+(`IdleScreen`), which can't draw anything here. A key reached PineBoard, but the saver never finishes appearing, and PineBoard waits for
+that before it takes it away. libtvpi, in PineBoard, now sets the saver to never start (`ActivationDelay` 0 in
+`com.apple.TVScreenSaver`) unless a time was chosen in Settings. Checked in QEMU: after seven idle minutes the picture is there
+and the next key moves the focus.
 
 ### A spinlock timeout under QEMU
 
@@ -826,7 +850,7 @@ Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
 
 - **Presses.** An arrow or Return from a keyboard comes to an app as `UIPressType` 2000 + its HID usage (Up is 2082), not
   as the remote's types; `userland/common/press.h` maps them. Escape and the port's Home key both come as Menu (5).
-  libtvpi sends every key as a 30 ms tap, so an app never sees one held. TubeTV gives Menu to the page as Back, and
+  Keys from the serial console are 30 ms taps; a USB keyboard's are held as long as they are. TubeTV gives Menu to the page as Back, and
   leaves at three quick presses.
 - **DebugTV** reads the SoC's temperature, clock and throttle flags from `kern.tvpi_board`, a string that the kernel's
   performance report (`bcm_usb_kbd.h`) fills. A kernel without it: the page says so.
@@ -849,8 +873,8 @@ for the Mac, to try them against a server without tvOS.
   AVFoundation -11819. Its thread waits in `FigPlaybackBossSnapTimeToIFrameWithRange` for a synchronous XPC reply from
   another process. The reason for that isn't known. An exact seek (tolerance zero) doesn't go there and works. HLS and
   files without sound aren't affected.
-- **Music ends as it starts.** An item with only sound runs to its end at once when the audio route has no output; a
-  film keeps its time. The player says so.
+- **Music ended as it started** while the port had no sound: an item with only sound runs to its end at once when the
+  audio route has no output; a film keeps its time. With section 27 music plays. (The seek above wasn't tried again.)
 - **Keychain:** an ad-hoc signed app gets -34018 until it has `application-identifier` and `keychain-access-groups`
   entitlements; `build-app.sh` now signs every app with its bundle identifier there.
 - **UIKit:** `UINavigationBarAppearance` ends the app on tvOS (`setBackgroundImage:` works). System buttons keep a stale
@@ -1483,3 +1507,62 @@ under `/private/var/preferences/SystemConfiguration` on the stick. IPConfigurati
 
 Left over: interrupts (SPIs 157/158) instead of the poll, checksum offload, an ARP check that the leased address
 is not taken, and an IOKit entry for `tvpi_vnet` (QEMU's virtio-net), which still uses libtvpi's keys.
+
+## 27. Sound over HDMI
+
+Sound goes from an app to `audiomxd`, tvOS's audio server, through a plug-in of ours into the kernel, and by DMA into the
+HDMI block of the Pi 4. It has been proved in QEMU; on a Pi it is untested as of 24 December 2026.
+
+### The kernel: `/dev/tvpi-audio`
+
+`bsd/dev/arm/bcm_hdmi_audio.c`. The firmware sets the picture up; the driver adds the sound to its signal: the FIFO that
+takes the samples (the MAI), the audio InfoFrame, and N and CTS, from which the TV makes 48 kHz again (6144 and 148500 at
+1080p60). The registers are after Linux's `vc4_hdmi.c`.
+
+- **A ring that plays for ever.** One DMA channel, paced by the FIFO (DREQ 10), plays 256 pieces of 192 frames, 1.024 s in
+  all. After each piece a second control block copies silence over it. So there are no interrupts, nothing runs on the
+  processors while there is sound, and when nobody writes, silence follows by itself.
+- **Frames have numbers.** `pwrite()` at 4 × the number puts frames in their place; `read()` gives the number that plays now
+  and when that was. Frames too late, or more than a ring ahead, are left out and counted (`sysctl kern.tvpi_audio`).
+- The FIFO wants IEC 60958 subframes, with preamble, channel status and parity, which the driver makes.
+- The sound starts at the first read or write. Boot-arg `hdmiaudio=0`: no device. If the firmware chose DVI, there is no
+  sound and the log says so; `hdmi_drive=2` in `config.txt` (our scripts write it) makes it HDMI.
+
+### The audio server: `TvpiAudio.driver`
+
+`userland/audio`, an `AudioServerPlugIn` in `/System/Library/Audio/Plug-Ins/HAL`. tvOS's virtual audio device looks for a
+device with the UID `HDMI` and builds its route on it: apps see "Apple TV (HDMIOutput)", 48 kHz, 2 channels.
+
+### 24 MHz
+
+With all of that in place no tone played. The audio server asked for a first cycle and gave up after 3 s (-66681). A trace of
+the plug-in's clock showed why: the server's own sample times ran ahead of the clock by exactly 54/24. **CoreAudio has the
+rate of the processors' counter compiled into it, 24 MHz**, in some 25 places (`AudioGetHostClockFrequency`, `HALS_IOClock`,
+`configure_thread_for_realtime`, ...): on every Apple device it is that. It doesn't ask `mach_timebase_info`. The Pi 4's
+counter runs at 54 MHz.
+
+The BCM2711 has a prescaler between the crystal and the counter (`0xff800008`: rate = crystal × register / 2^31), which the
+firmware leaves at 1:1. The loader (`loader/Timebase.c`) sets it to 954437177, 24.000000 MHz, before anything else, then
+measures the counter against the system timer, which has its own divider. If the rate isn't 24 MHz it puts the old value
+back, and the log has `The counter stays at ... no sound`. The kernel takes the rate from the device tree and gives it to
+programs, so everything that asks stays right. `CNTFRQ_EL0` still says 54 MHz, because only EL3 can write it; nothing here reads it
+after the loader.
+
+### Testing without a Pi
+
+`scripts/build-qemu.sh` adds two models: `patches/qemu-pi4-audio.patch` (the HDMI registers, and a FIFO that takes the DMA's
+words at 48 kHz and writes them to `RPX_HDMI_AUDIO=FILE`) and `patches/qemu-pi4-timebase.patch` (the prescaler).
+`scripts/test-sound.sh` boots tvOS, plays the Debug app's 440 Hz tone and has `tools/hdmi-audio/check.py` read the file:
+
+| Check | Result |
+|---|---|
+| subframes: preambles, parity, channel status | 12,108,288 frames, none wrong |
+| the clock | 150364 frames in 2993 ms |
+| the tone | 2.01 s of 440.0 Hz without a click, the same on both sides |
+| tvOS's own clicks when the focus moves | there: 0.32 s each |
+| FilesTV: a film with AAC, a seek in it, an M4A, an MP3 at 44.1 kHz | all play in time, 440 Hz without a click for up to 29 s |
+| the same at 54 MHz | FAIL: no tone, or 130 clicks in it |
+
+Volume keys do nothing, as on an Apple TV whose TV has the volume: tvOS's own level takes 3 dB off and stays there.
+
+What the model can't show: whether a real TV takes the packets, and what the DMA's memory type does on the real bus.
