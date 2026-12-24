@@ -5,6 +5,10 @@ APP='DebugTV'
 BUNDLE_ID='org.rpi-xnu.DebugTV'
 DISPLAY_NAME='Debug'
 SCENE_DELEGATE='DebugSceneDelegate'
-SRCS='main.m pages.m'
-FRAMEWORKS='CoreGraphics AVFoundation AVFAudio CoreMedia VideoToolbox Metal GameController QuartzCore'
+SRCS='main.m pages.m video.m'
+CFLAGS_EXTRA='-march=armv8-a+crc'
+CLIPS=$(cd "$(dirname "$0")/../.." && pwd)/build/clips
+"$(dirname "$0")/make-clips.sh" "$CLIPS"
+RESOURCES=$CLIPS
+FRAMEWORKS='CoreGraphics AVFoundation AVFAudio CoreMedia VideoToolbox CoreVideo Metal GameController QuartzCore'
 source "$(dirname "$0")/../common/build-app.sh"

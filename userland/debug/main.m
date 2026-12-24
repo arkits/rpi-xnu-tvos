@@ -25,13 +25,6 @@ label(UIView *in, CGRect frame, CGFloat size)
 
 #pragma mark Full-screen tests
 
-/* The whole screen, in focus, so every press comes here. Menu (Back, Escape) twice within a second leaves. */
-@interface DebugTestView : UIView
-@property (nonatomic, copy) void (^press)(UIPress *, BOOL down);
-@property (nonatomic, copy) void (^leave)(void);
-@property (nonatomic) CFTimeInterval menu_at;
-@end
-
 @implementation DebugTestView
 
 - (BOOL)canBecomeFocused
@@ -67,9 +60,6 @@ label(UIView *in, CGRect frame, CGFloat size)
 	[self pressesEnded:presses withEvent:event];
 }
 
-@end
-
-@interface DebugTestController : UIViewController
 @end
 
 @implementation DebugTestController

@@ -2,7 +2,8 @@
 # Build QEMU 11.1.4 for aarch64 with patches/qemu-raspi.patch: raspi4b's SD controllers advertise
 # SDMA and ADMA2, so the kernel's driver (bsd/dev/arm/bcm_sdhci.c) moves a request with one command instead of
 # one register access per 4 bytes -- the difference between minutes and seconds of disk reading under HVF.
-# patches/qemu-hvf-dirty.patch: a guest write to the last page of RAM (the framebuffer's) crashed QEMU under HVF.
+# patches/qemu-hvf-dirty.patch: a guest write to the last page of RAM (the framebuffer's) crashed QEMU under HVF;
+# and memory regions that end inside one of the Mac's 16 KB pages are given to HVF by whole pages only.
 # patches/qemu-a72-nocrypto.patch: the Pi 4's A72 has no AES/SHA/PMULL instructions; QEMU's had them.
 # patches/qemu-pi4-v3d.patch: a small model of the Pi 4's V3D GPU (power, ident, MMU, TFU; control lists end without
 # drawing), for scripts/test-v3d.sh and scripts/test-gl.sh.
@@ -13,6 +14,8 @@
 # patches/qemu-pi4-audio.patch: HDMI 0's registers and its sound FIFO, filled by the DMA controller at 48 kHz; with
 # RPX_HDMI_AUDIO=FILE what arrives there goes to that file, for scripts/test-sound.sh.
 # patches/qemu-pi4-timebase.patch: the prescaler before the cores' counter, with which the loader makes it run at 24 MHz.
+# patches/qemu-pi4-film.patch: the HVS's other display lists: planes of films (YCbCr, 8 and 10 bits, in rows or columns, scaled)
+# and the interface over them, for scripts/test-video.sh; a list the hardware would not show is told: "hvs: BAD LIST".
 # patches/qemu-dma-check.patch: for tools/cachecheck: a plugin hears of every device's reads and writes of RAM, and of a
 # page's memory type; and DC by address faults on an address that is not mapped, as the hardware's does.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
@@ -53,6 +56,9 @@ if ! grep -q RPX_HDMI_AUDIO "$D/qemu-$V/hw/arm/raspi4b.c"; then
 fi
 if ! grep -q rpx_gt_scale "$D/qemu-$V/hw/intc/bcm2836_control.c"; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-timebase.patch"
+fi
+if [ ! -f "$D/qemu-$V/hw/arm/rpx_hvs_planes.h" ]; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-film.patch"
 fi
 mkdir -p "$D/build"; cd "$D/build"
 # --disable-pvg: apple-gfx does not build with the macOS 27 SDK (PGTask_t is obsoleted), and raspi4b has no use for it

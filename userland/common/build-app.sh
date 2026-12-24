@@ -3,7 +3,7 @@
 # Set before: APP (the bundle's and the program's name), BUNDLE_ID, DISPLAY_NAME (under the icon), SCENE_DELEGATE (class),
 #   SRCS (files beside build.sh).
 # May be set: FRAMEWORKS (besides UIKit and Foundation), EXTRA_PLIST (more Info.plist keys),
-#   CFLAGS_EXTRA and LIBS_EXTRA (words for the compiler, before and after the sources).
+#   RESOURCES (a directory to copy into the bundle), CFLAGS_EXTRA and LIBS_EXTRA (words for the compiler, before and after the sources).
 # The build.sh's argument is the bundle to make; default: build/userland/$APP.app
 set -euo pipefail
 COMMON=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -93,6 +93,7 @@ PLIST
 /usr/libexec/PlistBuddy -c "Merge $T/icon.plist" "$T/Info.plist" >/dev/null
 plutil -convert binary1 -o "$OUT/Info.plist" "$T/Info.plist"
 printf 'APPL????' > "$OUT/PkgInfo"
+[ -z "${RESOURCES:-}" ] || cp -RX "$RESOURCES" "$OUT/"
 # (the identifier is what the keychain files an app's secrets under; without one it refuses)
 cat > "$T/entitlements.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

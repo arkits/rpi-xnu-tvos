@@ -1,0 +1,509 @@
+--- a/hw/arm/raspi4b.c	2026-12-24 09:56:47
++++ b/hw/arm/raspi4b.c	2026-12-24 09:45:45
+@@ -125,6 +125,50 @@
+     int64_t rewrite_at;
+     uint32_t written, latched;
+ } rpx_hvs;
++
++#include "rpx_hvs_planes.h"
++
++/*
++ * rpi-xnu: a list of more than the firmware's one plane (a film under the interface): composed when it is new, from the
++ * planes' memory as it is then. The same list is not composed again: a kernel that draws into what is shown is not seen to.
++ */
++static void rpx_hvs_compose(uint32_t at)
++{
++    static uint32_t last[96];
++    static uint32_t last_at, frames;
++    BCM2835FBState *fb = rpx_hvs.fb;
++    uint32_t *memory = &rpx_hvs.regs[RPX_HVS_LIST_MEMORY / 4], now[96] = { 0 }, n = 0;
++    bool fresh = !fb->hvs_composed || last_at != at;
++    size_t bytes = (size_t)fb->config.xres * fb->config.yres * 4;
++
++    /* (the words but those the HVS itself has written: a context is 0xc0c0c0c0 once more when a list is written) */
++    for (uint32_t i = at; i < 4096 && n < 96; i++) {
++        fresh |= memory[i] == 0xc0c0c0c0 && i > at + 3 && i < at + 7;
++        now[n++] = memory[i];
++        if (memory[i] == 0x80000000) {
++            break;
++        }
++    }
++    if (!fresh && memcmp(now, last, sizeof(now)) == 0) {
++        return;
++    }
++    if (fb->hvs_pixels == NULL || fb->hvs_pixels_size != bytes) {
++        g_free(fb->hvs_pixels);
++        fb->hvs_pixels = g_malloc(bytes);
++        fb->hvs_pixels_size = bytes;
++    }
++    hvsm_compose(memory, at, fb->hvs_pixels, fb->config.xres, fb->config.yres, rpx_hvs.regs[0x54 / 4] & (1u << 24));
++    for (uint32_t i = 0; i < n; i++) {
++        last[i] = memory[at + i];
++    }
++    memset(last + n, 0, sizeof(last) - n * 4);
++    last_at = at;
++    if (frames++ == 0) {
++        fprintf(stderr, "hvs: a list of more than one plane at word %u\n", at);
++    }
++    fb->hvs_composed = true;
++    fb->invalidate = true;
++}
+ 
+ static uint64_t rpx_hvs_read(void *opaque, hwaddr addr, unsigned size)
+ {
+@@ -133,6 +177,10 @@
+ 
+ static void rpx_hvs_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
++    if ((addr & 0x7ffc) == 4) {
++        rpx_hvs.regs[1] &= ~(uint32_t)value;            /* (DISPSTAT: what is written as one is cleared) */
++        return;
++    }
+     rpx_hvs.regs[(addr & 0x7ffc) / 4] = (uint32_t)value;
+ }
+ 
+@@ -186,8 +234,16 @@
+         if (at + 8 < RPX_HVS_WORDS - RPX_HVS_LIST_MEMORY / 4) {
+             uint32_t *list = &rpx_hvs.regs[RPX_HVS_LIST_MEMORY / 4 + at];
+             uint32_t ptr = list[5], pitch = list[7] & 0xffff;
++            uint32_t words = (list[0] >> 24) & 0x3f;
+ 
+-            if (list[0] != 0x80000000 && pitch != 0) {
++            rpx_hvs.regs[0x34 / 4] = at;                /* DISPLACT1: the list being shown */
++            if (words != 8 || (list[0] & 0x1f) != 7 || (at + words < 4096 && list[words] != 0x80000000)) {
++                rpx_hvs_compose(at);
++            } else if (list[0] != 0x80000000 && pitch != 0) {
++                if (fb->hvs_composed) {
++                    fb->hvs_composed = false;
++                    fb->invalidate = true;
++                }
+                 if (!fb->hvs_on || fb->hvs_base != (ptr & 0x3fffffff) || fb->hvs_pitch != pitch) {
+                     fb->hvs_base = ptr & 0x3fffffff;
+                     fb->hvs_pitch = pitch;
+--- a/hw/arm/rpx_hvs_planes.h	1969-12-31 16:00:00
++++ b/hw/arm/rpx_hvs_planes.h	2026-12-24 09:54:31
+@@ -0,0 +1,388 @@
++/*
++ * rpi-xnu: a display list of the BCM2711's HVS with more in it than the firmware's one plane, put together as the hardware
++ * would from the list's words alone (what they mean: Linux's drivers/gpu/drm/vc4, vc4_regs.h and vc4_plane.c). Written
++ * without a look at the kernel's side of it (BCM2711Film.h), which it is there to check: what does not add up -- a plane's
++ * length, a scaling that does not make the size it says, a filter that is none, an address the HVS does not reach -- is
++ * said on stderr ("hvs: BAD LIST") and the plane left out.
++ *
++ * Planes: 32 bits of any byte order with or without alpha, unscaled; YCbCr 4:2:0 of two planes, 8 bits in rows, 8 or 10 bits
++ * in columns of 128 bytes, scaled either way. The scaler takes the nearest pixel at the place the filter's middle would be.
++ */
++#ifndef RPX_HVS_PLANES_H
++#define RPX_HVS_PLANES_H
++
++#define HVSM_LINES 15360        /* the line memory: 60 K pixels, 4 to a word */
++
++typedef struct HVSMScale {
++    int kind;                   /* 0 none, 1 filter, 2 area */
++    uint32_t step;
++    int32_t phase;              /* 64ths */
++} HVSMScale;
++
++typedef struct HVSMPlane {
++    uint32_t format, order, tiling, x, y, w, h, sw, sh, mode, alpha, ptr[2], pitch[2], ctx, ptrctx[2];
++    bool unity, premult, yuv;
++    uint32_t csc[3];
++    HVSMScale sx[2], sy[2];     /* [0] luma or RGB, [1] chroma */
++} HVSMPlane;
++
++static const char *hvsm_scale(const uint32_t *w, uint32_t *n, uint32_t end, int field, uint32_t from_x, uint32_t to_x,
++                              uint32_t from_y, uint32_t to_y, HVSMScale *x, HVSMScale *y)
++{
++    /* what each direction does, by the field's value: H filter/V filter, area/filter, filter/area, area/area, ... */
++    static const uint8_t kinds[8][2] = { {1, 1}, {2, 1}, {1, 2}, {2, 2}, {1, 0}, {0, 1}, {0, 2}, {2, 0} };
++
++    x->kind = kinds[field][0];
++    y->kind = kinds[field][1];
++    for (int pass = 1; pass <= 2; pass++) {             /* the filter's words first, then the areas' */
++        for (int d = 0; d < 2; d++) {
++            HVSMScale *s = d ? y : x;
++            uint32_t from = d ? from_y : from_x, to = d ? to_y : to_x;
++
++            if (s->kind != pass) {
++                continue;
++            }
++            if (*n + (pass == 1 ? 1 : 2) + d > end) {
++                return "the plane ends in its scaling words";
++            }
++            s->step = pass == 1 ? (w[*n] >> 8) & 0x1ffff : (w[*n] >> 8) & 0x1fffff;
++            s->phase = pass == 1 ? ((int32_t)(w[*n] << 25)) >> 25 : 0;
++            if (pass == 2) {
++                uint32_t recip = w[*n + 1];
++
++                if (s->step == 0 || recip > 0xffff || llabs((int64_t)recip * s->step - 0x100000000LL) > 2 * (int64_t)s->step) {
++                    return "an area's reciprocal is not that of its step";
++                }
++            } else if (!(w[*n] & (1u << 30))) {
++                return "a filter whose taps are not made to sum to one";
++            }
++            *n += pass;
++            if (d) {
++                (*n)++;                                 /* (the vertical one's context) */
++            }
++            /* the step makes the size from the source, to a pixel */
++            if (llabs((int64_t)s->step * to - ((int64_t)from << 16)) > 0x10000 + 2 * (int64_t)to) {
++                return "a step that does not make the size";
++            }
++            if (pass == 1 && s->step > 0x18000 + 2) {
++                return "a filter that skips pixels";
++            }
++        }
++    }
++    if ((x->kind == 0 && from_x != to_x) || (y->kind == 0 && from_y != to_y)) {
++        return "sizes that differ without scaling";
++    }
++    return NULL;
++}
++
++/* The filter at word AT of the list memory: for each of its 8 phases four taps that sum to about 256 */
++static bool hvsm_filter(const uint32_t *memory, uint32_t at)
++{
++    int c[33];
++
++    if (at + 11 > 4096) {
++        return false;
++    }
++    for (int i = 0; i < 33; i++) {
++        c[i] = ((int32_t)((memory[at + i / 3] >> (9 * (i % 3))) << 23)) >> 23;
++    }
++    for (int p = 0; p < 8; p++) {
++        /* the second half's words run backwards, each word's three forwards; 17 is a gap */
++        #define RPX_COEFF(k) ((k) <= 16 ? c[k] : c[3 * (10 - (31 - (k)) / 3) + (31 - (k)) % 3])
++        int sum = RPX_COEFF(p) + RPX_COEFF(p + 8) + RPX_COEFF(p + 16) + RPX_COEFF(p + 24);
++
++        if (sum < 236 || sum > 276) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static const char *hvsm_parse(const uint32_t *memory, uint32_t at, HVSMPlane *p, uint32_t across, uint32_t down)
++{
++    const uint32_t *w = memory + at;
++    uint32_t n = 1, size = (w[0] >> 24) & 0x3f, scl0 = (w[0] >> 5) & 7, scl1 = (w[0] >> 8) & 7;
++    int planes;
++
++    memset(p, 0, sizeof(*p));
++    if (!(w[0] & (1u << 30)) || at + size >= 4096) {
++        return "not a plane";
++    }
++    p->format = w[0] & 0x1f;
++    p->order = (w[0] >> 13) & 3;
++    p->tiling = (w[0] >> 20) & 3;
++    p->unity = w[0] & (1u << 15);
++    p->yuv = p->format != 7;
++    planes = p->yuv ? 2 : 1;
++    if (!(p->format == 7 && p->tiling == 0) && !(p->format == 9 && p->tiling == 0) &&
++        !((p->format == 12 || p->format == 17) && p->tiling == 2)) {
++        return "a format the model does not have";
++    }
++    p->x = w[n] & 0x3fff;
++    p->y = (w[n++] >> 16) & 0xfff;
++    p->mode = w[n] >> 30;
++    p->premult = w[n] & (1u << 29);
++    p->alpha = (w[n++] >> 4) & 0xfff;
++    if (!p->unity) {
++        p->w = w[n] & 0x1fff;
++        p->h = (w[n++] >> 16) & 0x1fff;
++    }
++    p->sw = w[n] & 0x1fff;
++    p->sh = (w[n++] >> 16) & 0x1fff;
++    if (p->unity) {
++        p->w = p->sw;
++        p->h = p->sh;
++    }
++    if (!p->w || !p->h || !p->sw || !p->sh || p->x + p->w > across || p->y + p->h > down) {
++        return "a plane that is not on the screen";
++    }
++    p->ctx = at + n++;
++    for (int i = 0; i < planes; i++) {
++        p->ptr[i] = w[n++];
++        if ((p->ptr[i] >> 30) != 3) {
++            return "an address that is not of the uncached first gigabyte";
++        }
++        p->ptr[i] &= 0x3fffffff;
++    }
++    for (int i = 0; i < planes; i++) {
++        p->ptrctx[i] = at + n++;
++    }
++    for (int i = 0; i < planes; i++) {
++        p->pitch[i] = w[n++] & 0xffff;
++    }
++    if (p->yuv) {
++        const char *bad;
++        uint32_t lines, need;
++
++        for (int i = 0; i < 3; i++) {
++            p->csc[i] = w[n++];
++        }
++        lines = w[n++];
++        need = p->sw * 4;                               /* 16 bytes a pixel of a line, 4 to a word */
++        if (lines % 32 || lines + need > HVSM_LINES) {
++            return "more line memory than there is";
++        }
++        bad = hvsm_scale(w, &n, size, scl0, p->sw / 2, p->w, p->sh / 2, p->h, &p->sx[1], &p->sy[1]);
++        if (!bad && !p->unity) {
++            bad = hvsm_scale(w, &n, size, scl1, p->sw, p->w, p->sh, p->h, &p->sx[0], &p->sy[0]);
++        }
++        if (bad) {
++            return bad;
++        }
++        if (p->sx[0].kind == 1 || p->sy[0].kind == 1 || p->sx[1].kind == 1 || p->sy[1].kind == 1) {
++            for (int i = 0; i < 4; i++) {
++                if (n >= size || !hvsm_filter(memory, w[n++] & 0x3fff)) {
++                    return "a filter that is none";
++                }
++            }
++        }
++    } else if (!p->unity) {
++        return "a scaled RGB plane, which the model does not have";
++    }
++    if (n != size) {
++        return "a plane whose length is not that of its words";
++    }
++    return NULL;
++}
++
++/* The two pixels of the source on both sides of the middle of pixel I made: the first, and how far it is to the second (256ths) */
++static int hvsm_at(const HVSMScale *s, int i, int most, int *second, int *part)
++{
++    int64_t at;
++    int first;
++
++    if (s->kind == 0) {
++        *part = 0;
++        return *second = i < most ? i : most - 1;
++    }
++    /* (the filter's own start is half a step and half a pixel before that middle) */
++    at = (int64_t)i * s->step + s->step / 2;
++    if (s->kind == 1) {
++        at += (int64_t)(s->phase + 32) * 1024;
++    }
++    at -= 0x8000;
++    *part = at >> 8 & 255;
++    first = at >> 16;
++    *second = MIN(MAX(first + 1, 0), most - 1);
++    return MIN(MAX(first, 0), most - 1);
++}
++
++/* row ROW of a plane's samples (N of them), each of 10 bits, in OUT */
++static void hvsm_row(const HVSMPlane *p, const uint8_t *base, uint32_t pitch, uint32_t row, uint32_t n, uint16_t *out)
++{
++    if (p->format == 17) {
++        for (uint32_t k = 0; k < n; k++) {
++            out[k] = (ldl_le_p(base + (size_t)(k / 96) * pitch * 128 + row * 128 + k % 96 / 3 * 4) >> (10 * (k % 3))) & 0x3ff;
++        }
++    } else if (p->format == 12) {
++        for (uint32_t k = 0; k < n; k++) {
++            out[k] = base[(size_t)(k / 128) * pitch * 128 + row * 128 + k % 128] << 2;
++        }
++    } else {
++        for (uint32_t k = 0; k < n; k++) {
++            out[k] = base[(size_t)row * pitch + k] << 2;
++        }
++    }
++}
++
++/* lines A and B of N samples, PART (256ths) of the way from one to the other, in OUT */
++static void hvsm_mix(const uint16_t *a, const uint16_t *b, int part, uint32_t n, uint16_t *out)
++{
++    for (uint32_t k = 0; k < n; k++) {
++        out[k] = (a[k] * (256 - part) + b[k] * part + 128) >> 8;
++    }
++}
++
++/* a coefficient of 10 bits, 256ths, whose top two bits are 0, 1, 2 and -1 */
++static int hvsm_coeff(uint32_t bits)
++{
++    bits &= 0x3ff;
++    return bits >= 0x300 ? (int)bits - 0x400 : (int)bits;
++}
++
++static uint8_t *hvsm_fetch(uint32_t at, size_t bytes)
++{
++    uint8_t *p = g_malloc(bytes + 64);
++
++    if (address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, p, bytes) != MEMTX_OK) {
++        memset(p, 0x55, bytes);
++    }
++    return p;
++}
++
++static void hvsm_draw_yuv(const HVSMPlane *p, uint32_t *out, uint32_t across)
++{
++    uint32_t wide = p->format == 17 ? 96 : 128, columns = (p->sw + wide - 1) / wide;
++    size_t luma = p->tiling ? (size_t)p->pitch[0] * 128 * (columns - 1) + 128 * p->sh : (size_t)p->pitch[0] * p->sh;
++    size_t chroma = p->tiling ? (size_t)p->pitch[1] * 128 * (columns - 1) + 128 * (p->sh / 2) : (size_t)p->pitch[1] * (p->sh / 2);
++    uint8_t *y = hvsm_fetch(p->ptr[0], luma), *c = hvsm_fetch(p->ptr[1], chroma);
++    int y_all = hvsm_coeff(p->csc[1] >> 2), cb_g = hvsm_coeff(p->csc[1] >> 22), cr_g = hvsm_coeff(p->csc[1] >> 12);
++    int cb_r = hvsm_coeff(p->csc[2] >> 20), cr_r = hvsm_coeff(p->csc[2] >> 10), cb_b = hvsm_coeff(p->csc[2]);
++    int cr_b = hvsm_coeff((p->csc[0] >> 24) | (p->csc[1] & 3) << 8);
++    int y_off = (int8_t)(p->csc[0] >> 16), cb_off = (int8_t)(p->csc[0] >> 8), cr_off = (int8_t)p->csc[0];
++    g_autofree int *at = g_new(int, 6 * p->w);
++    int *xl = at, *xl2 = at + p->w, *xlp = at + 2 * p->w, *xc = at + 3 * p->w, *xc2 = at + 4 * p->w, *xcp = at + 5 * p->w;
++    g_autofree uint16_t *rows = g_new(uint16_t, 6 * (p->sw + 2));
++    uint16_t *la = rows, *lb = la + p->sw + 2, *lm = lb + p->sw + 2, *ca = lm + p->sw + 2, *cb2 = ca + p->sw + 2, *cm = cb2 + p->sw + 2;
++
++    for (uint32_t i = 0; i < p->w; i++) {
++        xl[i] = hvsm_at(&p->sx[0], i, p->sw, &xl2[i], &xlp[i]);
++        xc[i] = hvsm_at(&p->sx[1], i, p->sw / 2, &xc2[i], &xcp[i]);
++    }
++    for (uint32_t j = 0; j < p->h; j++) {
++        uint32_t *to = out + (size_t)(p->y + j) * across + p->x;
++        int second, part, first = hvsm_at(&p->sy[0], j, p->sh, &second, &part);
++
++        hvsm_row(p, y, p->pitch[0], first, p->sw, la);
++        hvsm_row(p, y, p->pitch[0], second, part ? p->sw : 0, lb);
++        hvsm_mix(la, part ? lb : la, part, p->sw, lm);
++        first = hvsm_at(&p->sy[1], j, p->sh / 2, &second, &part);
++        hvsm_row(p, c, p->pitch[1], first, p->sw / 2 * 2, ca);
++        hvsm_row(p, c, p->pitch[1], second, part ? p->sw / 2 * 2 : 0, cb2);
++        hvsm_mix(ca, part ? cb2 : ca, part, p->sw / 2 * 2, cm);
++        for (uint32_t i = 0; i < p->w; i++) {
++            int l, cb, cr, r, g, b;                     /* 10 bits */
++
++            l = (lm[xl[i]] * (256 - xlp[i]) + lm[xl2[i]] * xlp[i] + 128) >> 8;
++            cb = (cm[2 * xc[i]] * (256 - xcp[i]) + cm[2 * xc2[i]] * xcp[i] + 128) >> 8;
++            cr = (cm[2 * xc[i] + 1] * (256 - xcp[i]) + cm[2 * xc2[i] + 1] * xcp[i] + 128) >> 8;
++            if (p->order == 1) {                        /* (Cr first) */
++                int t = cb;
++                cb = cr;
++                cr = t;
++            }
++            l += y_off * 4;
++            cb += (cb_off - 128) * 4;
++            cr += (cr_off - 128) * 4;
++            r = (y_all * l + cb_r * cb + cr_r * cr + 512) >> 10;
++            g = (y_all * l + cb_g * cb + cr_g * cr + 512) >> 10;
++            b = (y_all * l + cb_b * cb + cr_b * cr + 512) >> 10;
++            to[i] = 0xff000000 | (uint32_t)MIN(MAX(r, 0), 255) << 16 | (uint32_t)MIN(MAX(g, 0), 255) << 8 |
++                    (uint32_t)MIN(MAX(b, 0), 255);
++        }
++    }
++    g_free(y);
++    g_free(c);
++}
++
++static void hvsm_draw_rgb(const HVSMPlane *p, uint32_t *out, uint32_t across)
++{
++    uint8_t *px = hvsm_fetch(p->ptr[0], (size_t)p->pitch[0] * p->sh);
++
++    for (uint32_t j = 0; j < p->h; j++) {
++        uint32_t *to = out + (size_t)(p->y + j) * across + p->x;
++
++        for (uint32_t i = 0; i < p->w; i++) {
++            uint32_t v = ldl_le_p(px + (size_t)j * p->pitch[0] + 4 * i), a, d = to[i], r, g, b, k;
++
++            /* order 2: A R G B from the word's top; 3: A B G R */
++            if (p->order == 3) {
++                v = (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++            } else if (p->order != 2) {
++                v = 0xffff00ff;
++            }
++            a = p->mode == 0 ? v >> 24 : p->alpha >> 4;
++            k = 255 - a;
++            r = v >> 16 & 0xff;
++            g = v >> 8 & 0xff;
++            b = v & 0xff;
++            if (!p->premult) {
++                r = r * a / 255;
++                g = g * a / 255;
++                b = b * a / 255;
++            }
++            r = MIN(255, r + (d >> 16 & 0xff) * k / 255);
++            g = MIN(255, g + (d >> 8 & 0xff) * k / 255);
++            b = MIN(255, b + (d & 0xff) * k / 255);
++            to[i] = 0xff000000 | r << 16 | g << 8 | b;
++        }
++    }
++    g_free(px);
++}
++
++/*
++ * The list at word AT of MEMORY onto OUT (ACROSS x DOWN), the contexts written as the hardware does. FILL: black where no
++ * plane is; without it what is there is whatever the pipe had: green here, to be seen. Whether it was all as it should be.
++ */
++static bool hvsm_compose(uint32_t *memory, uint32_t at, uint32_t *out, uint32_t across, uint32_t down, bool fill)
++{
++    bool good = true;
++
++    for (size_t i = 0; i < (size_t)across * down; i++) {
++        out[i] = fill ? 0xff000000 : 0xff00ff00;
++    }
++    for (int planes = 0; at < 4096 && memory[at] != 0x80000000; planes++) {
++        HVSMPlane p;
++        const char *bad = planes > 16 ? "a list without an end" : hvsm_parse(memory, at, &p, across, down);
++        uint32_t size = (memory[at] >> 24) & 0x3f;
++
++        if (bad) {
++            static int told;
++
++            if (told++ < 20) {
++                fprintf(stderr, "hvs: BAD LIST: %s: plane %d at word %u:", bad, planes, at);
++                for (uint32_t i = 0; i < MAX(size, 8) && at + i < 4096; i++) {
++                    fprintf(stderr, " %08x", memory[at + i]);
++                }
++                fprintf(stderr, "\n");
++            }
++            good = false;
++            if (planes > 16 || size == 0) {
++                break;
++            }
++        } else {
++            if (p.yuv) {
++                hvsm_draw_yuv(&p, out, across);
++            } else {
++                hvsm_draw_rgb(&p, out, across);
++            }
++            memory[p.ctx] = 0x04000000 | (p.y + p.h / 2) << 16;
++            for (int i = 0; i < (p.yuv ? 2 : 1); i++) {
++                memory[p.ptrctx[i]] = 0xc0000000 | (p.ptr[i] + p.pitch[i] * (p.sh / 2));
++            }
++        }
++        at += size;
++    }
++    return good;
++}
++#endif
+--- a/hw/display/bcm2835_fb.c	2026-12-24 09:56:47
++++ b/hw/display/bcm2835_fb.c	2026-12-24 09:38:27
+@@ -161,6 +161,20 @@
+     uint32_t xoff = 0, yoff = 0;
+ 
+     if (s->lock || !s->config.xres) {
++        return true;
++    }
++
++    /* rpi-xnu: planes the HVS model has put together */
++    if (s->hvs_composed && surface_bits_per_pixel(surface) == 32 &&
++        s->hvs_pixels_size == (size_t)s->config.xres * s->config.yres * 4) {
++        if (s->invalidate) {
++            for (uint32_t y = 0; y < s->config.yres; y++) {
++                memcpy((uint8_t *)surface_data(surface) + (size_t)y * surface_stride(surface),
++                       s->hvs_pixels + (size_t)y * s->config.xres, (size_t)s->config.xres * 4);
++            }
++            qemu_console_update(s->con, 0, 0, s->config.xres, s->config.yres);
++            s->invalidate = false;
++        }
+         return true;
+     }
+ 
+--- a/include/hw/display/bcm2835_fb.h	2026-12-24 09:56:47
++++ b/include/hw/display/bcm2835_fb.h	2026-12-24 09:38:27
+@@ -59,6 +59,10 @@
+      */
+     bool hvs_on;
+     uint32_t hvs_base, hvs_pitch;
++    /* ...or, of a list of several planes, the picture the model has put together (0xffRRGGBB, xres x yres) */
++    bool hvs_composed;
++    uint32_t *hvs_pixels;
++    size_t hvs_pixels_size;
+ };
+ 
+ void bcm2835_fb_reconfigure(BCM2835FBState *s, BCM2835FBConfig *newconfig);

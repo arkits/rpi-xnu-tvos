@@ -859,7 +859,7 @@ Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
   (`TUBE_UA`; `TUBE_URL` for another page).
 - **Most videos don't play in it.** This WebKit (8624.1.16.13.2) has no Media Source: the classes aren't in it, and
   the preference changes nothing. YouTube falls back to one 640x360 H.264 MP4, which few videos still have (1 of 5
-  tried). Apple's software H.264 decoder plays that one. HEVC, VP9 and AV1 have no decoder here.
+  tried). Apple's software H.264 decoder plays that one.
 - **JavaScript** runs in WebKit's interpreter, without the JIT, so expect the page to be slow on a Pi (not measured).
 
 #### JellyTV and FilesTV
@@ -1051,6 +1051,30 @@ address at the next frame. With `fb_hvs=1` (the default) the kernel does the sam
 (written again when the mailbox changes the framebuffer), and at every refresh the plane's address latched and shown
 on QEMU's screen, its context word set inside that frame. A screenshot is then of what the HVS fetches.
 `RPX_HVS_REWRITE_S=N` has the "firmware" write its list somewhere else after N seconds, to test the way back.
+
+#### Films, shown by the HVS
+
+A film's pictures reach the display driver as they left the decoder: a swap with two layers, the window server's frame
+(see-through where the film is) and under it a surface of two planes, `420v` or for 10 bits `x420`. The processor would
+have to convert, scale and blend 2 million pixels 24 to 60 times a second; the HVS does all of it while it reads them.
+
+- The driver (`filmOf`, `filmCopy`, `filmShow`) copies the picture into one of three buffers of its own below 1 GB, then
+  writes a list of two planes and an end into the list memory above the firmware's, and points the channel at it. After
+  the film, or when a swap has more in it than that, the channel goes back to the firmware's list.
+- `BCM2711Film.h` makes the words: YCbCr in rows for 8 bits, in columns of 128 bytes (three 10-bit samples a word) for 10;
+  the conversion (BT.709 above 576 lines, else BT.601), the scaler's filter, its line memory. Pictures larger than
+  1920x1088 are halved by the copy.
+- CoreAnimation takes 1920x1200 as the largest layer of a display that names no limit, and sends anything larger through
+  Apple's memory scaler, which isn't there: `backboardd` died at the first 4K picture. The driver now says 4096
+  (`IOMFBMaxSrcPixels`).
+- `fb_film=0`: films drawn by the processor (`drawYUV`), as is one the HVS can't show.
+- The `films:` lines on the console: the list, and every 10 s the pictures copied and what a copy took. `THE HVS CAME TOO
+  LATE` there would mean the HVS could not fetch the list's pixels in time.
+
+`tools/hvsfilm/run.sh` checks the lists on the Mac in a second, with the QEMU model of these planes
+(`patches/qemu-pi4-film.patch`). `scripts/test-video.sh` plays the Debug app's films in tvOS: every decoded frame against
+ffmpeg's by its CRC, and pictures of the screen against ffmpeg's frames. Decoders seen working in QEMU, in Apple's
+software: H.264, HEVC (8 and 10 bits, to 4K). There is one for AV1 too, which nobody has tried.
 
 ### The kernel driver
 
@@ -1325,6 +1349,8 @@ doesn't set them up again after a reset fails.
 | `WSGL=force scripts/test-wsgl.sh`, HVS model | scanout of the V3D's buffers | PASS; every frame a V3D buffer shown as it is, no job failed |
 | `WSGL=force scripts/test-wsgl.sh`, buffer pool | buffers taken from the pool | PASS; in the busiest 10 s Mesa's `CREATE_BO` took 79 ms in all instead of 653, then 10 ms; a buffer from the pool about 80 us, a new one 2.8 ms |
 | `SNAPSHOT=off scripts/test-gl.sh`, twice on one image | Mesa's shader cache from boot to boot | the first boot writes 101 files (1.3 MB); the second finds every shader, its first frame 186 ms instead of 262 |
+
+| `scripts/test-video.sh`; with `GL=software`; with `BOOTARGS=fb_film=0`; with `RPX_HVS_REWRITE_S=66` | five films: H.264 720p and 1080p, HEVC 1080p of 8 and 10 bits, HEVC 4K of 10 bits | PASS: every frame's CRC right, none dropped; the screen 35-37 dB from ffmpeg's frame, 4K 27 dB (halved) |
 
 QEMU's framebuffer is at most 2560 lines high, so the loader gets two pages of 1080 lines there and not the three
 it asks for first. With one page (a firmware that gives no more) the display draws into the page that is shown, as

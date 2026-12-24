@@ -13,7 +13,7 @@ is on the right and is refreshed every second.
 | CPU & Memory | processors and memory | the same |
 | Network | interfaces and addresses | tests DNS, HTTPS and the download speed |
 | Sound | the audio route | plays a tone of 440 Hz for 2 seconds |
-| Video & Web | video decoders and WebKit | |
+| Video & Web | video decoders and WebKit | decodes the test films, every frame checked; then Films: plays them |
 | Controllers | game controllers | |
 | Buttons | | starts the test: every press, how long it was, its HID usage |
 | Screen | | starts the test: colour bars, gradients, edges, one-pixel lines, plain colours, motion |
@@ -37,4 +37,6 @@ scripts/install-apps.sh IMAGE     # all of our apps, into a disk image or a moun
 ## Files
 
 - `main.m`: the list, the button test and the screen test
+- `video.m`, `video.h`: the video tests. `make-clips.sh` makes their films with ffmpeg (without it the app has none);
+  `DEBUG_FILMS="URL URL"` in the app's environment plays others.
 - `pages.m`, `pages.h`: the pages of text. To add one, write a function that returns its text and add it to `debug_pages()`.

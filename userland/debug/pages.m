@@ -2,6 +2,7 @@
  * DebugTV's pages of text: the board's sensors, processors and memory, network, sound, video and web.
  */
 #import "pages.h"
+#import "video.h"
 #import <AVFAudio/AVFAudio.h>
 #import <GameController/GameController.h>
 #import <Metal/Metal.h>
@@ -483,13 +484,7 @@ video_text(void)
 			{ "JPEG", kCMVideoCodecType_JPEG },
 		};
 		for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
-			f = NULL;
-			CMVideoFormatDescriptionCreate(NULL, codecs[i].type, 640, 360, NULL, &f);
-			[s appendFormat:@"%-10s %@, hardware %s\n", codecs[i].name, f ? decoder(f) : @"no format",
-			    VTIsHardwareDecodeSupported(codecs[i].type) ? "yes" : "no"];
-			if (f) {
-				CFRelease(f);
-			}
+			[s appendFormat:@"%-10s hardware %s\n", codecs[i].name, VTIsHardwareDecodeSupported(codecs[i].type) ? "yes" : "no"];
 		}
 		id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
 		[s appendFormat:@"\nMetal      %@\n", gpu ? gpu.name : @"no device"];
@@ -498,7 +493,7 @@ video_text(void)
 		    NSClassFromString(@"WKWebView")] objectForInfoDictionaryKey:@"CFBundleVersion"] : @"missing"];
 		text = s;
 	});
-	return text;
+	return [text stringByAppendingString:video_test_text()];
 }
 
 #pragma mark Controllers
@@ -557,7 +552,8 @@ debug_pages(void)
 		page(@"CPU & Memory", cpu_text, @"Select: load every processor, or stop", ^(UIViewController *v) { (void)v; stress(); }),
 		page(@"Network", network_text, @"Select: test DNS, HTTPS and the download speed", ^(UIViewController *v) { (void)v; net_test(); }),
 		page(@"Sound", sound_text, @"Select: play a tone", ^(UIViewController *v) { (void)v; sound_test(); }),
-		page(@"Video & Web", video_text, nil, nil),
+		page(@"Video & Web", video_text, @"Select: decode the test films", ^(UIViewController *v) { (void)v; video_test(); }),
+		page(@"Films", films_text, @"Select: play the test films on the screen", ^(UIViewController *v) { films_play(v); }),
 		page(@"Controllers", controllers_text, nil, nil),
 	];
 }

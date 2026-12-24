@@ -43,8 +43,8 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 **After that**
 
 - **Our apps on the real Pi.** Jellyfin, Files, YouTube Web and Debug have run in QEMU only.
-- **Video.** Only H.264 plays, decoded by the processor. The Pi 4 has decoders for H.264 (V4L2 M2M on Linux) and HEVC in hardware;
-  both would need a kernel driver and a decoder plug-in for VideoToolbox.
+- **Video.** H.264 and HEVC play, decoded by the processor with Apple's own decoders. The Pi 4 has decoders for both in hardware;
+  each needs a kernel driver and a decoder plug-in for VideoToolbox. HEVC is first (being worked on).
 - **4K output.** The V3D can't draw 4K at 60 frames a second, but the display controller can scale 1080p up for free.
 - **Ethernet with interrupts.** The driver looks at the hardware every millisecond.
 
@@ -55,7 +55,7 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 - **The App Store and protected video.** They need FairPlay, which needs Apple's hardware.
 - **Wi-Fi and Bluetooth.** Nobody has started on either. Setup is skipped, because it waits for a Bluetooth remote.
 - **AES and SHA in hardware.** The Pi 4's processor lacks the instructions that Apple's code uses, so the kernel emulates them. It works,
-  and it makes encryption slow.
+  and it makes encryption slow. Faster routines in software could take their place.
 
 ## 3. How we test
 

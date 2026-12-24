@@ -14,7 +14,7 @@ changes all of that, or forgets the server. "Save without connecting" is for one
 | Pictures | JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC |
 | Text | plain text, Markdown, logs, subtitles, source files and the like |
 | PDF | yes |
-| Video | MP4, M4V and MOV with H.264 |
+| Video | MP4, M4V and MOV with H.264 or HEVC |
 | Sound | MP3, M4A, WAV and others that tvOS plays |
 | WebM, MKV, AVI and others | no: tvOS has no decoder for them |
 
