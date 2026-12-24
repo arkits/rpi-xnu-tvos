@@ -5,11 +5,8 @@ APP='FilesTV'
 BUNDLE_ID='org.rpi-xnu.FilesTV'
 DISPLAY_NAME='Files'
 SCENE_DELEGATE='FilesSceneDelegate'
-SRCS='main.m viewer.m smb.m find.m ../common/kit.m ../common/player.m'
+SRCS='main.m viewer.m smb.m find.m ../common/kit.m ../common/rows.m ../common/player.m'
 FRAMEWORKS='CoreGraphics ImageIO AVFoundation AVFAudio CoreMedia QuartzCore Security UniformTypeIdentifiers'
-ICON_TEXT='SMB'
-SHELF_TEXT='Files on the network'
-ICON_COLORS='e08a1e 7a3b0c'
 D=$(cd "$(dirname "$0")/../.." && pwd)/deps/libsmb2
 "$(dirname "$0")/build-smb2.sh" || exit 1
 CFLAGS_EXTRA="-isystem $D/libsmb2-libsmb2-7.0.0/include"

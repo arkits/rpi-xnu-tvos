@@ -11,7 +11,7 @@
 #import "find.h"
 #import "viewer.h"
 #import "../common/kit.h"
-#import "../common/press.h"
+#import "../common/rows.h"
 
 static void
 behind(void (^work)(void))
@@ -24,101 +24,6 @@ front(void (^work)(void))
 {
 	dispatch_async(dispatch_get_main_queue(), work);
 }
-
-/* A list with symbols; rows are titles, details and what Select does */
-@interface Row : NSObject
-@property (nonatomic, copy) NSString *symbol, *title, *detail;
-@property (nonatomic, copy) void (^select)(void), (^options)(void);
-@end
-@implementation Row
-@end
-
-static Row *
-row(NSString *symbol, NSString *title, NSString *detail, void (^select)(void))
-{
-	Row *r = [Row new];
-	r.symbol = symbol;
-	r.title = title;
-	r.detail = detail;
-	r.select = select;
-	return r;
-}
-
-@interface RowsController : UITableViewController
-@property (nonatomic) NSArray<NSArray<Row *> *> *sections;
-@property (nonatomic) NSArray<NSString *> *headers;
-@property (nonatomic) UILabel *empty;
-- (void)note:(NSString *)text;
-@end
-
-@implementation RowsController
-
-- (void)viewDidLoad
-{
-	[super viewDidLoad];
-	self.tableView.rowHeight = 74;
-	self.tableView.remembersLastFocusedIndexPath = YES;
-	self.tableView.contentInset = UIEdgeInsetsMake(20, 120, 60, 120);
-	self.empty = [UILabel new];
-	self.empty.textAlignment = NSTextAlignmentCenter;
-	self.empty.numberOfLines = 0;
-	self.empty.textColor = UIColor.lightGrayColor;
-	self.empty.font = [UIFont systemFontOfSize:34];
-	self.tableView.backgroundView = self.empty;
-}
-
-- (void)note:(NSString *)text { self.empty.text = text; }
-
-/* the first row, until there has been another */
-- (NSIndexPath *)indexPathForPreferredFocusedViewInTableView:(UITableView *)t
-{
-	(void)t;
-	return self.sections.count && self.sections[0].count ? [NSIndexPath indexPathForRow:0 inSection:0] : nil;
-}
-
-- (Row *)at:(NSIndexPath *)p { return self.sections[(NSUInteger)p.section][(NSUInteger)p.row]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { (void)t; return (NSInteger)self.sections.count; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { (void)t; return (NSInteger)self.sections[(NSUInteger)s].count; }
-
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s
-{
-	(void)t;
-	return (NSUInteger)s < self.headers.count && self.sections[(NSUInteger)s].count ? self.headers[(NSUInteger)s] : nil;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p
-{
-	UITableViewCell *c = [t dequeueReusableCellWithIdentifier:@"row"] ?:
-	    [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"row"];
-	Row *r = [self at:p];
-	c.textLabel.text = r.title;
-	c.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-	c.detailTextLabel.text = r.detail;
-	c.detailTextLabel.font = [UIFont monospacedDigitSystemFontOfSize:26 weight:UIFontWeightRegular];
-	c.imageView.image = [UIImage systemImageNamed:r.symbol];
-	c.imageView.tintColor = UIColor.systemOrangeColor;
-	return c;
-}
-
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p
-{
-	[t deselectRowAtIndexPath:p animated:NO];
-	[self at:p].select();
-}
-
-- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
-{
-	UITableViewCell *c = (UITableViewCell *)[UIFocusSystem focusSystemForEnvironment:self].focusedItem;
-	NSIndexPath *p = [c isKindOfClass:[UITableViewCell class]] ? [self.tableView indexPathForCell:c] : nil;
-	Row *r = p ? [self at:p] : nil;
-	if (press_type(presses.anyObject) == UIPressTypePlayPause && r.options) {
-		r.options();
-	} else {
-		[super pressesBegan:presses withEvent:event];
-	}
-}
-
-@end
 
 /* A folder of a share ("" is its top) */
 
@@ -320,25 +225,13 @@ row(NSString *symbol, NSString *title, NSString *detail, void (^select)(void))
 	NSMutableArray<Row *> *mine = [NSMutableArray array], *found = [NSMutableArray array];
 	NSMutableArray<NSString *> *hosts = [[saved.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)] mutableCopy];
 	NSDictionary *first = parse_smb([NSBundle.mainBundle objectForInfoDictionaryKey:@"DefaultServer"] ?: @"");
-	if (first && !saved[first[@"host"]]) {
+	if (first && !saved[first[@"host"]] && ![first[@"host"] isEqual:[NSUserDefaults.standardUserDefaults stringForKey:@"forgotten"]]) {
 		[hosts insertObject:first[@"host"] atIndex:0];
 	}
 	for (NSString *host in hosts) {
 		NSDictionary *s = saved[host] ?: first;
 		Row *r = row(@"server.rack", host, saved[host] ? ([s[@"user"] length] ? s[@"user"] : @"guest") : nil, ^{ [me open:host with:s]; });
-		if (saved[host]) {
-			r.options = ^{
-				choose(me, host, @[@"Sign in as somebody else", @"Forget this server"], ^(NSUInteger i) {
-					if (i == 0) {
-						[me ask:host with:s note:nil];
-					} else {
-						secret_set(host, nil);
-						[me save:host as:nil];
-						[me fill];
-					}
-				});
-			};
-		}
+		r.options = ^{ [me ask:host with:s note:nil]; };
 		[mine addObject:r];
 	}
 	for (NSString *name in self.announced) {
@@ -350,48 +243,93 @@ row(NSString *symbol, NSString *title, NSString *detail, void (^select)(void))
 			[found addObject:row(@"network", name, nil, ^{ [me open:name.lowercaseString with:nil]; })];
 		}
 	}
-	Row *add = row(@"plus", @"Other server\u2026", nil, ^{
-		[KeyboardController askFrom:me title:@"Server: a name or an address, and /share if you like" text:@"" secure:NO done:^(NSString *text) {
-			NSDictionary *d = text.length ? parse_smb(text) : nil;
-			if (d) {
-				[me open:d[@"host"] with:d];
+	NSMutableArray<Row *> *more = [NSMutableArray arrayWithObject:row(@"plus", @"Add a server\u2026", nil, ^{ [me ask:nil with:nil note:nil]; })];
+	if (hosts.count) {
+		[more addObject:row(@"pencil", @"Edit a server\u2026", nil, ^{
+			if (hosts.count == 1) {
+				mine[0].options();
+			} else {
+				choose(me, @"Which server?", hosts, ^(NSUInteger i) { mine[i].options(); });
 			}
-		}];
-	});
-	self.sections = @[mine, found, @[add]];
+		})];
+	}
+	self.sections = @[mine, found, more];
 	[self.tableView reloadData];
-}
-
-- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s
-{
-	(void)t;
-	return s == 0 && [self saved].count ? @"Play/Pause: sign in as somebody else, or forget the server" : nil;
 }
 
 - (void)open:(NSString *)host with:(NSDictionary *)s
 {
 	if ([self saved][host]) {
-		[self connect:host user:s[@"user"] ?: @"" password:secret_get(host) ?: @"" share:s[@"share"] form:nil];
+		[self connect:host user:s[@"user"] ?: @"" password:secret_get(host) ?: @"" share:s[@"share"] form:nil was:nil];
 	} else {
 		[self ask:host with:s note:nil];
 	}
 }
 
+- (void)forget:(NSString *)host
+{
+	secret_set(host, nil);
+	[self save:host as:nil];
+	/* (the one the app was built for would be back in the list) */
+	[NSUserDefaults.standardUserDefaults setObject:host forKey:@"forgotten"];
+}
+
+- (void)keep:(NSString *)host user:(NSString *)user password:(NSString *)password share:(NSString *)share
+{
+	secret_set(host, user.length ? password : nil);
+	[self save:host as:@{@"user": user, @"share": share ?: @""}];
+}
+
+/* A server's address and sign-in, to fill in or to change. host: nil for a new one. */
 - (void)ask:(NSString *)host with:(NSDictionary *)s note:(NSString *)note
 {
-	FormController *f = [[FormController alloc] initWithTitle:host fields:@[
+	NSString *share = [s[@"share"] length] ? [@"/" stringByAppendingString:s[@"share"]] : @"";
+	FormController *f = [[FormController alloc] initWithTitle:host ?: @"Add a server" fields:@[
+		[FormField key:@"address" title:@"Address" value:host ? [NSString stringWithFormat:@"smb://%@%@", host, share] : nil
+		    placeholder:@"smb://name or 192.168.1.20, and /share if you like" secure:NO],
 		[FormField key:@"user" title:@"User name" value:s[@"user"] placeholder:@"guest" secure:NO],
-		[FormField key:@"password" title:@"Password" value:@"" placeholder:@"none" secure:YES]]];
+		[FormField key:@"password" title:@"Password" value:host ? secret_get(host) : nil placeholder:@"none" secure:YES]]];
 	f.note = note;
 	__weak ServersController *me = self;
+	/* the form's values; nil, and it says so, without an address */
+	NSDictionary *(^read)(FormController *, NSDictionary *) = ^NSDictionary *(FormController *form, NSDictionary *v) {
+		NSDictionary *d = parse_smb(v[@"address"]);
+		if (!d) {
+			[form say:@"Which server? A name or an address, like smb://nas or 192.168.1.20" busy:NO];
+			return nil;
+		}
+		return @{@"host": d[@"host"], @"share": d[@"share"] ?: @"", @"user": [v[@"user"] length] ? v[@"user"] : d[@"user"] ?: @"",
+		    @"password": v[@"password"]};
+	};
 	[f addButton:@"Connect" action:^(FormController *form, NSDictionary *v) {
-		[me connect:host user:v[@"user"] password:v[@"password"] share:s[@"share"] form:form];
+		NSDictionary *d = read(form, v);
+		if (d) {
+			[me connect:d[@"host"] user:d[@"user"] password:d[@"password"] share:d[@"share"] form:form was:host];
+		}
 	}];
+	[f addButton:@"Save without connecting" action:^(FormController *form, NSDictionary *v) {
+		NSDictionary *d = read(form, v);
+		if (d && !me.connecting) {
+			if (host && ![host isEqual:d[@"host"]]) {
+				[me forget:host];
+			}
+			[me keep:d[@"host"] user:d[@"user"] password:d[@"password"] share:d[@"share"]];
+			[form.navigationController popToRootViewControllerAnimated:NO];
+		}
+	}];
+	if (host && ([self saved][host] || ![self.announced containsObject:host])) {
+		[f addButton:@"Forget this server" action:^(FormController *form, NSDictionary *v) {
+			(void)v;
+			[me forget:host];
+			[form.navigationController popToRootViewControllerAnimated:NO];
+		}];
+	}
 	[self.navigationController pushViewController:f animated:NO];
 }
 
-/* form: where it was asked for, or nil when it was saved */
+/* form: where it was asked for, or nil when it was saved; was: the server's name before it was changed there, or nil */
 - (void)connect:(NSString *)host user:(NSString *)user password:(NSString *)password share:(NSString *)share form:(FormController *)form
+    was:(NSString *)was
 {
 	if (self.connecting) {
 		return;
@@ -437,8 +375,10 @@ row(NSString *symbol, NSString *title, NSString *detail, void (^select)(void))
 				}
 				return;
 			}
-			secret_set(host, user.length ? password : nil);
-			[self save:host as:@{@"user": user, @"share": share ?: @""}];
+			if (was && ![was isEqual:host]) {
+				[self forget:was];
+			}
+			[self keep:host user:user password:password share:share];
 			UIViewController *next = one ? [[FolderController alloc] initWithLogin:l share:one path:@""] :
 			    [[SharesController alloc] initWithLogin:l title:host shares:shares];
 			[nav setViewControllers:@[nav.viewControllers[0], next] animated:NO];

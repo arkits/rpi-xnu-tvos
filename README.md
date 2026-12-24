@@ -86,15 +86,15 @@ Menu is Back; press it three times quickly to leave.
 
 ![YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)](docs/tvos-tubetv.png)
 
-**Jellyfin** ([`userland/jellyfin`](userland/jellyfin/README.md), JellyTV): a client for a Jellyfin server. Sign in with a name and password or with
-Quick Connect; then continue watching, next up, libraries, search, resuming, sound tracks and subtitles, and the server
+**Jellyfin** ([`userland/jellyfin`](userland/jellyfin/README.md), JellyTV): a client for Jellyfin servers, which are added and
+changed in the app. Sign in with a name and password or with Quick Connect; then continue watching, next up, libraries, search, resuming, sound tracks and subtitles, and the server
 hears what was watched. H.264 up to the height in Settings (480p at first) plays as it is; the server converts anything
 else.
 
 ![Jellyfin: the start page](docs/tvos-jellyfin-home.png)
 ![Jellyfin: a film](docs/tvos-jellyfin-film.png)
 
-**Files** ([`userland/files`](userland/files/README.md), FilesTV): the files on SMB servers (Windows, Samba, a NAS), found by Bonjour or by name,
+**Files** ([`userland/files`](userland/files/README.md), FilesTV): the files on SMB servers (Windows, Samba, a NAS), found by Bonjour or added in the app,
 with [libsmb2](https://github.com/sahlberg/libsmb2) (LGPL 2.1; the build downloads it). It shows pictures, text and PDFs
 and plays MP4/MOV with H.264. It only reads.
 

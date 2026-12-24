@@ -7,6 +7,7 @@ Pi yet.
 ![Jellyfin: a film](../../docs/tvos-jellyfin-film.png)
 
 - Sign in with a name and password, or with Quick Connect (a code that you enter where you are signed in already)
+- Several servers: Settings > Servers adds one, switches between them, changes an address or forgets one
 - Continue watching, next up, libraries and search
 - Resume, sound tracks and subtitles; the server is told what was watched
 - Settings: the largest picture (360p to 1080p, 480p at first), and signing out
@@ -38,7 +39,13 @@ userland/jellyfin/build.sh        # build/userland/JellyTV.app
 scripts/install-apps.sh IMAGE     # all of our apps, into a disk image or a mounted tvOS root
 ```
 
-To have your server filled in, put `JELLYFIN_SERVER=http://nas:8096` in `userland/local.sh` (not in git) or in the
+## Servers
+
+The address is typed in the app: a name (`nas`), an address (`192.168.1.20`) or a URL (`https://films.example.org/jelly`).
+Without a scheme it means `http` and port 8096. Servers that answer on the network are listed by themselves. If a server
+gets another address, change it under Edit a server: it is asked who it is, and the sign-in stays if it is the same one.
+
+To have a server filled in from the start, put `JELLYFIN_SERVER=http://nas:8096` in `userland/local.sh` (not in git) or in the
 environment.
 
 ## Files

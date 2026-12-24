@@ -1,8 +1,8 @@
-# Source this from an app's build.sh: builds a tvOS app of our own: arm64, UIKit, an icon from make-icon.swift, ad-hoc
+# Source this from an app's build.sh: builds a tvOS app of our own: arm64, UIKit, an icon (icon.swift beside build.sh), ad-hoc
 # signed (the kernel's AMFI stand-in takes ad-hoc code). scripts/prepare-tvos-root.sh installs it in /Applications.
 # Set before: APP (the bundle's and the program's name), BUNDLE_ID, DISPLAY_NAME (under the icon), SCENE_DELEGATE (class),
-#   SRCS (files beside build.sh), ICON_TEXT, SHELF_TEXT (the Top Shelf picture's).
-# May be set: FRAMEWORKS (besides UIKit and Foundation), ICON_COLORS (two of rrggbb), EXTRA_PLIST (more Info.plist keys),
+#   SRCS (files beside build.sh).
+# May be set: FRAMEWORKS (besides UIKit and Foundation), EXTRA_PLIST (more Info.plist keys),
 #   CFLAGS_EXTRA and LIBS_EXTRA (words for the compiler, before and after the sources).
 # The build.sh's argument is the bundle to make; default: build/userland/$APP.app
 set -euo pipefail
@@ -20,22 +20,25 @@ src=(); for f in $SRCS; do src+=("$HERE/$f"); done
 xcrun $SDK clang -target arm64-apple-tvos$MIN -fobjc-arc -Os -Wall -Wextra -I"$COMMON" ${CFLAGS_EXTRA:-} \
   "${fw[@]}" -o "$OUT/$APP" "${src[@]}" ${LIBS_EXTRA:-}
 
-# The icon: a layered image stack (tvOS wants two layers at least) and the Top Shelf images, in an asset catalog
-swift "$COMMON/make-icon.swift" "$T" "$ICON_TEXT" "$SHELF_TEXT" ${ICON_COLORS:-1a73f2 7326bf} >/dev/null
+# The icon: a layered image stack (0 is the back; tvOS wants two layers to five) and the Top Shelf images, in an asset catalog
+xcrun --sdk macosx swiftc -parse-as-library -module-cache-path "$T/modules" -o "$T/make-icon" "$COMMON/make-icon.swift" "$HERE/icon.swift"
+layers=$("$T/make-icon" "$T" "$DISPLAY_NAME")
 A=$T/Assets.xcassets; B="$A/App Icon & Top Shelf Image.brandassets"
 info='"info":{"author":"xcode","version":1}'
 stack() {   # stack DIR SUFFIX SCALES...
   local d="$B/$1.imagestack" s=$2; shift 2
-  mkdir -p "$d"; echo "{\"layers\":[{\"filename\":\"Front.imagestacklayer\"},{\"filename\":\"Back.imagestacklayer\"}],$info}" > "$d/Contents.json"
-  for layer in Front Back; do
+  local list="" layer
+  for ((layer = layers; layer >= 0; layer--)); do             # the front one first
+    list="$list${list:+,}{\"filename\":\"$layer.imagestacklayer\"}"
     local l="$d/$layer.imagestacklayer"; mkdir -p "$l/Content.imageset"; echo "{$info}" > "$l/Contents.json"
-    local lower=$(echo $layer | tr A-Z a-z) images=""
+    local images=""
     for sc in "$@"; do
-      local f=$lower-$s$([ $sc = 2x ] && echo @2x).png; cp "$T/$f" "$l/Content.imageset/"
+      local f=$layer-$s$([ $sc = 2x ] && echo @2x).png; cp "$T/$f" "$l/Content.imageset/"
       images="$images${images:+,}{\"idiom\":\"tv\",\"scale\":\"$sc\",\"filename\":\"$f\"}"
     done
     echo "{\"images\":[$images],$info}" > "$l/Content.imageset/Contents.json"
   done
+  echo "{\"layers\":[$list],$info}" > "$d/Contents.json"
 }
 imageset() {   # imageset NAME FILE
   local d="$B/$1.imageset"; mkdir -p "$d"; cp "$T/$2.png" "$T/$2@2x.png" "$d/"

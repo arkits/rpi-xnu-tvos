@@ -5,7 +5,9 @@ yet.
 
 ![Files: a share](../../docs/tvos-files.png)
 
-Servers are found by Bonjour, or you type a name or address. A sign-in is remembered; without one you are a guest.
+Servers are found by Bonjour, or you add one in the app: Add a server takes an address like `smb://nas`, `192.168.1.20` or
+`smb://nas/films` (to go straight to one share), a user name and a password; without them you are a guest. Edit a server
+changes all of that, or forgets the server. "Save without connecting" is for one that is off at the moment.
 
 | Kind | Opens |
 |---|---|
@@ -20,7 +22,7 @@ Servers are found by Bonjour, or you type a name or address. A sign-in is rememb
 
 | Where | Key | Does |
 |---|---|---|
-| Servers | Play/Pause | sign in as somebody else, or forget the server |
+| Servers | Play/Pause | edit the server, or forget it |
 | Pictures | Left, Right | the one before or after |
 | Pictures | Select | shows or hides the name |
 | Pictures | Play/Pause | slideshow, 6 seconds each |
@@ -42,7 +44,7 @@ userland/files/build.sh           # build/userland/FilesTV.app; the first time, 
 scripts/install-apps.sh IMAGE     # all of our apps, into a disk image or a mounted tvOS root
 ```
 
-To have your server in the list from the start, put `FILES_SERVER=smb://nas` in `userland/local.sh` (not in git) or in the
+To have a server in the list from the start, put `FILES_SERVER=smb://nas` in `userland/local.sh` (not in git) or in the
 environment.
 
 ## Files

@@ -5,11 +5,8 @@ APP='JellyTV'
 BUNDLE_ID='org.rpi-xnu.JellyTV'
 DISPLAY_NAME='Jellyfin'
 SCENE_DELEGATE='JellySceneDelegate'
-SRCS='main.m api.m ../common/kit.m ../common/player.m'
+SRCS='main.m api.m ../common/kit.m ../common/rows.m ../common/player.m'
 FRAMEWORKS='CoreGraphics ImageIO AVFoundation AVFAudio CoreMedia QuartzCore Security'
-ICON_TEXT='JF'
-SHELF_TEXT='Jellyfin'
-ICON_COLORS='aa5cc3 00a4dc'
 [ ! -f "$(dirname "$0")/../local.sh" ] || source "$(dirname "$0")/../local.sh"
 # (servers at home mostly speak plain http)
 EXTRA_PLIST="<key>DefaultServer</key><string>${JELLYFIN_SERVER:-}</string>

@@ -10,12 +10,28 @@
 #import "api.h"
 #import "../common/kit.h"
 #import "../common/player.h"
+#import "../common/rows.h"
 
 static Jellyfin *jelly;
 static NSString *const item_fields = @"Overview,PrimaryImageAspectRatio,ChildCount";
 
 static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults; }
 static int quality(void) { return (int)[prefs() integerForKey:@"height"] ?: 480; }
+
+/* The servers: address -> {name, id, user (its id), login (the user's name)}. A token is kept apart, by its server. */
+static NSDictionary<NSString *, NSDictionary *> *servers(void) { return [prefs() dictionaryForKey:@"servers"] ?: @{}; }
+static NSString *token_of(NSString *server) { return [@"token " stringByAppendingString:server]; }
+
+static void
+save_server(NSString *server, NSDictionary *what)               /* nil: forget it */
+{
+	NSMutableDictionary *d = [servers() mutableCopy];
+	d[server] = what;
+	[prefs() setObject:d forKey:@"servers"];
+	if (!what) {
+		secret_set(token_of(server), nil);
+	}
+}
 
 static double
 ticks(id t)
@@ -698,7 +714,9 @@ open_item(UIViewController *from, NSDictionary *item, NSArray<NSDictionary *> *a
 
 /* The first screen when signed in */
 
-static UIViewController *first_screen(void);
+static void first_screens(UINavigationController *nav);
+static NSDictionary *current(void);
+static UIViewController *servers_screen(void);
 
 @interface HomeController : ShelvesController
 @property (nonatomic) NSUInteger round;
@@ -716,7 +734,7 @@ bar_button(NSString *title, void (^act)(void))
 - (instancetype)init
 {
 	if ((self = [super initSideways:YES])) {
-		self.title = [prefs() stringForKey:@"name"] ?: @"Jellyfin";
+		self.title = current()[@"name"] ?: @"Jellyfin";
 	}
 	return self;
 }
@@ -753,10 +771,14 @@ bar_button(NSString *title, void (^act)(void))
 	for (int i = 0; i < 4; i++) {
 		[names addObject:[NSString stringWithFormat:@"%@Video up to %dp", heights[i] == quality() ? @"\u2713 " : @"", heights[i]]];
 	}
-	[names addObject:@"Sign out"];
+	[names addObjectsFromArray:@[@"Servers\u2026", @"Sign out"]];
 	choose(self, @"Settings", names, ^(NSUInteger i) {
 		if (i < 4) {
 			[prefs() setInteger:heights[i] forKey:@"height"];
+			return;
+		}
+		if (i == 4) {
+			[self.navigationController pushViewController:servers_screen() animated:NO];
 			return;
 		}
 		[jelly post:@"/Sessions/Logout" query:nil body:nil then:^(id json, NSError *error) { (void)json; (void)error; }];
@@ -766,9 +788,9 @@ bar_button(NSString *title, void (^act)(void))
 
 - (void)signedOut
 {
-	secret_set(@"token", nil);
-	jelly.token = nil;
-	[self.navigationController setViewControllers:@[first_screen()] animated:NO];
+	secret_set(token_of(jelly.server), nil);
+	jelly = nil;
+	first_screens(self.navigationController);
 }
 
 /* All shelves are asked for at once and shown together, in their order, when the last has come. */
@@ -788,7 +810,8 @@ bar_button(NSString *title, void (^act)(void))
 		}
 		if (error) {
 			if (!me.shelves.count) {
-				me.empty.text = [NSString stringWithFormat:@"%@\n%@", jelly.server, error.localizedDescription];
+				me.empty.text = [NSString stringWithFormat:@"%@\n%@\n\nIts address can be changed in Settings, Servers.",
+				    jelly.server, error.localizedDescription];
 				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 					if (weak.view.window && round == weak.round) {
 						[weak load];
@@ -879,15 +902,20 @@ bar_button(NSString *title, void (^act)(void))
 
 @end
 
+/* info: what the server says of itself, {ServerName, Id}; was: its address before it was changed, or nil */
 static void
-signed_in(UINavigationController *nav, Jellyfin *j, NSString *name)
+signed_in(UINavigationController *nav, Jellyfin *j, NSDictionary *info, NSString *login, NSString *was)
 {
 	jelly = j;
-	secret_set(@"token", j.token);
+	if (was && ![was isEqual:j.server]) {
+		save_server(was, nil);
+	}
+	secret_set(token_of(j.server), j.token);
+	save_server(j.server, @{@"name": value(info, @"ServerName") ?: @"Jellyfin", @"id": value(info, @"Id") ?: @"", @"user": j.user,
+	    @"login": login ?: @""});
 	[prefs() setObject:j.server forKey:@"server"];
-	[prefs() setObject:j.user forKey:@"user"];
-	NSLog(@"JellyTV: signed in to %@ as %@", j.server, name);
-	[nav setViewControllers:@[first_screen()] animated:NO];
+	NSLog(@"JellyTV: signed in to %@ as %@", j.server, login);
+	first_screens(nav);
 }
 
 static NSString *
@@ -903,7 +931,7 @@ device_id(void)
 
 /* the server named, or why not; then the rest of the sign-in */
 static void
-reach(FormController *form, NSString *text, void (^then)(Jellyfin *j))
+reach(FormController *form, NSString *text, void (^then)(Jellyfin *j, NSDictionary *info))
 {
 	NSString *server = [Jellyfin serverFrom:text];
 	if (!server) {
@@ -917,33 +945,33 @@ reach(FormController *form, NSString *text, void (^then)(Jellyfin *j))
 			[form say:[NSString stringWithFormat:@"%@: %@", server, error.localizedDescription ?: @"this isn't Jellyfin."] busy:NO];
 			return;
 		}
-		[prefs() setObject:value(json, @"ServerName") ?: @"Jellyfin" forKey:@"name"];
 		[form say:nil busy:NO];
-		then(j);
+		then(j, json);
 	}];
 }
 
+/* was: a server that is known already, to sign in to or to change; or nil */
 static UIViewController *
-sign_in_screen(void)
+sign_in_screen(NSString *address, NSString *was)
 {
-	NSString *known = [prefs() stringForKey:@"server"] ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"DefaultServer"];
-	FormField *server = [FormField key:@"server" title:@"Server" value:known placeholder:@"name or address" secure:NO];
-	FormController *f = [[FormController alloc] initWithTitle:@"Jellyfin" fields:@[server,
-		[FormField key:@"user" title:@"User name" value:@"" placeholder:@"" secure:NO],
+	NSString *known = address ?: was ?: (servers().count ? nil : [NSBundle.mainBundle objectForInfoDictionaryKey:@"DefaultServer"]);
+	FormField *server = [FormField key:@"server" title:@"Address" value:known placeholder:@"http://name:8096, or a name or address" secure:NO];
+	FormController *f = [[FormController alloc] initWithTitle:was ? servers()[was][@"name"] ?: @"Jellyfin" : @"Jellyfin" fields:@[server,
+		[FormField key:@"user" title:@"User name" value:was ? servers()[was][@"login"] : @"" placeholder:@"" secure:NO],
 		[FormField key:@"password" title:@"Password" value:@"" placeholder:@"none" secure:YES]]];
 	[f addButton:@"Sign in" action:^(FormController *form, NSDictionary *v) {
-		reach(form, v[@"server"], ^(Jellyfin *j) {
+		reach(form, v[@"server"], ^(Jellyfin *j, NSDictionary *info) {
 			[form say:@"Signing in\u2026" busy:YES];
 			[j signInAs:v[@"user"] password:v[@"password"] then:^(NSString *name, NSError *error) {
 				[form say:error.localizedDescription busy:NO];
 				if (!error && form.navigationController.topViewController == form) {
-					signed_in(form.navigationController, j, name);
+					signed_in(form.navigationController, j, info, name, was);
 				}
 			}];
 		});
 	}];
 	[f addButton:@"Quick Connect: sign in with a code, on a phone or computer" action:^(FormController *form, NSDictionary *v) {
-		reach(form, v[@"server"], ^(Jellyfin *j) {
+		reach(form, v[@"server"], ^(Jellyfin *j, NSDictionary *info) {
 			UINavigationController *nav = form.navigationController;
 			CodeController *c = [CodeController new];
 			[nav pushViewController:c animated:NO];
@@ -959,7 +987,7 @@ sign_in_screen(void)
 				if (error) {
 					me.code.text = error.localizedDescription;
 				} else if (nav.topViewController == me) {
-					signed_in(nav, j, name);
+					signed_in(nav, j, info, name, was);
 				}
 			}];
 		});
@@ -985,19 +1013,153 @@ sign_in_screen(void)
 	return f;
 }
 
-static UIViewController *
-first_screen(void)
+static BOOL
+use_server(NSString *server)
 {
-	NSString *server = [prefs() stringForKey:@"server"], *user = [prefs() stringForKey:@"user"], *token = secret_get(@"token");
-	if (!server || !user || !token) {
-		return sign_in_screen();
+	NSString *user = servers()[server][@"user"], *token = server ? secret_get(token_of(server)) : nil;
+	if (!user || !token) {
+		return NO;
 	}
-	if (!jelly.token) {
+	if (![jelly.server isEqual:server]) {
 		jelly = [[Jellyfin alloc] initWithServer:server device:device_id()];
-		jelly.token = token;
-		jelly.user = user;
 	}
-	return [HomeController new];
+	jelly.token = token;
+	jelly.user = user;
+	[prefs() setObject:server forKey:@"server"];
+	return YES;
+}
+
+static NSDictionary *current(void) { return servers()[jelly.server ?: @""]; }
+
+/* The servers: those known, those that answer on this network, and one to type in */
+@interface ServersController : RowsController
+@property (nonatomic) NSArray<NSDictionary *> *found;
+@end
+
+@implementation ServersController
+
+- (void)viewDidLoad
+{
+	[super viewDidLoad];
+	self.title = @"Servers";
+	self.tint = UIColor.systemPurpleColor;
+	self.headers = @[@"", @"On this network"];
+	__weak ServersController *me = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSArray *found = [Jellyfin serversWithin:3];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			me.found = found;
+			[me fill];
+		});
+	});
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	[self fill];
+}
+
+- (void)fill
+{
+	__weak ServersController *me = self;
+	NSMutableArray<Row *> *known = [NSMutableArray array], *found = [NSMutableArray array];
+	NSArray<NSString *> *all = [servers().allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+	for (NSString *server in all) {
+		NSDictionary *d = servers()[server];
+		NSString *who = !secret_get(token_of(server)) ? @"signed out" : d[@"login"];
+		Row *r = row([server isEqual:jelly.server] ? @"checkmark.circle.fill" : @"server.rack", d[@"name"],
+		    [NSString stringWithFormat:@"%@   %@", server, who], ^{
+			if (use_server(server)) {
+				first_screens(me.navigationController);
+			} else {
+				[me.navigationController pushViewController:sign_in_screen(server, server) animated:NO];
+			}
+		});
+		r.options = ^{ [me edit:server]; };
+		[known addObject:r];
+	}
+	for (NSDictionary *d in self.found) {
+		NSString *server = [Jellyfin serverFrom:[value(d, @"Address") description] ?: @""];
+		if (server && !servers()[server]) {
+			[found addObject:row(@"network", value(d, @"Name") ?: @"Jellyfin", server, ^{
+				[me.navigationController pushViewController:sign_in_screen(server, nil) animated:NO];
+			})];
+		}
+	}
+	NSMutableArray<Row *> *more = [NSMutableArray arrayWithObject:row(@"plus", @"Add a server\u2026", nil, ^{
+		[me.navigationController pushViewController:sign_in_screen(nil, nil) animated:NO];
+	})];
+	if (all.count) {
+		[more addObject:row(@"pencil", @"Edit a server\u2026", nil, ^{
+			if (all.count == 1) {
+				[me edit:all[0]];
+			} else {
+				choose(me, @"Which server?", all, ^(NSUInteger i) { [me edit:all[i]]; });
+			}
+		})];
+	}
+	self.sections = @[known, found, more];
+	[self.tableView reloadData];
+}
+
+/* Another address for the same server keeps its sign-in; a different server never gets this one's token. */
+- (void)edit:(NSString *)was
+{
+	FormController *f = [[FormController alloc] initWithTitle:servers()[was][@"name"] fields:@[
+		[FormField key:@"server" title:@"Address" value:was placeholder:@"http://name:8096, or a name or address" secure:NO]]];
+	[f addButton:@"Save" action:^(FormController *form, NSDictionary *v) {
+		reach(form, v[@"server"], ^(Jellyfin *j, NSDictionary *info) {
+			UINavigationController *nav = form.navigationController;
+			NSDictionary *d = servers()[was];
+			if (nav.topViewController != form) {
+				return;
+			}
+			NSString *token = secret_get(token_of(was));
+			if (token && [d[@"id"] length] && [d[@"id"] isEqual:value(info, @"Id")]) {
+				j.token = token;
+				j.user = d[@"user"];
+				signed_in(nav, j, info, d[@"login"], was);
+				return;
+			}
+			[nav popViewControllerAnimated:NO];
+			[nav pushViewController:sign_in_screen(j.server, was) animated:NO];
+		});
+	}];
+	[f addButton:@"Forget this server" action:^(FormController *form, NSDictionary *v) {
+		(void)v;
+		NSString *token = secret_get(token_of(was));
+		if (token) {
+			Jellyfin *j = [[Jellyfin alloc] initWithServer:was device:device_id()];
+			j.token = token;
+			[j post:@"/Sessions/Logout" query:nil body:nil then:^(id json, NSError *error) { (void)json; (void)error; (void)j; }];
+		}
+		save_server(was, nil);
+		if ([jelly.server isEqual:was]) {
+			jelly = nil;
+			first_screens(form.navigationController);
+		} else {
+			[form.navigationController popViewControllerAnimated:NO];
+		}
+	}];
+	[self.navigationController pushViewController:f animated:NO];
+}
+
+@end
+
+static UIViewController *servers_screen(void) { return [ServersController new]; }
+
+/* Home where there is a sign-in, or else the sign-in, with the servers under it */
+static void
+first_screens(UINavigationController *nav)
+{
+	NSString *last = [prefs() stringForKey:@"server"];
+	if (use_server(last)) {
+		[nav setViewControllers:@[[HomeController new]] animated:NO];
+		return;
+	}
+	[nav setViewControllers:servers().count && !servers()[last ?: @""] ? @[servers_screen()] :
+	    @[servers_screen(), sign_in_screen(nil, servers()[last ?: @""] ? last : nil)] animated:NO];
 }
 
 @interface JellySceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -1009,7 +1171,15 @@ first_screen(void)
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
 {
 	(void)session; (void)options;
-	self.window = app_window(scene, first_screen());
+	/* (one server's sign-in, as earlier versions kept it) */
+	NSString *server = [prefs() stringForKey:@"server"], *user = [prefs() stringForKey:@"user"], *token = secret_get(@"token");
+	if (server && user && token && !servers().count) {
+		save_server(server, @{@"name": [prefs() stringForKey:@"name"] ?: @"Jellyfin", @"user": user, @"login": @""});
+		secret_set(token_of(server), token);
+		secret_set(@"token", nil);
+	}
+	self.window = app_window(scene, [UIViewController new]);
+	first_screens((UINavigationController *)self.window.rootViewController);
 }
 
 @end

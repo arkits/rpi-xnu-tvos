@@ -804,8 +804,8 @@ What it took, besides the persona fix of section 23 (which any app with a data c
   code, so it needs no provisioning profile and no entitlements.
 - **Being shown:** a bundle ID outside `com.apple` is enabled once `EnforceProvisioningOnSystemApps` is off. An app
   that isn't in `DefaultOrder.plist` goes to the front of the Home screen.
-- **The icon:** tvOS takes a layered image stack, not a PNG. `userland/common/make-icon.swift` draws the layers (a
-  gradient and "Hi") and the Top Shelf images. `userland/common/build-app.sh` lays out the `.brandassets` catalog, and `actool` compiles `Assets.car` and
+- **The icon:** tvOS takes a layered image stack, not a PNG. `userland/common/make-icon.swift` draws the
+  layers and the Top Shelf images from the app's `icon.swift`. `userland/common/build-app.sh` lays out the `.brandassets` catalog, and `actool` compiles `Assets.car` and
   the `CFBundleIcons` keys of `Info.plist`.
 - **LaunchServices:** lsd doesn't notice a new app in `/Applications`. `prepare-tvos-root.sh` also removes a saved
   database that lacks the bundle ID of one of our apps, and lsd registers 55 apps at the next boot.

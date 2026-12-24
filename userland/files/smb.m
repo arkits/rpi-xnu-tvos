@@ -31,6 +31,10 @@ smb_error(struct smb2_context *c, int rc)
 	if (code == ECONNREFUSED && c && smb2_get_nterror(c)) {
 		code = EACCES;
 	}
+	/* and its -1 with no status is a connection that never came about, not EPERM */
+	if (code == EPERM && !(c && smb2_get_nterror(c))) {
+		code = ETIMEDOUT;
+	}
 	NSString *why;
 	switch (code) {
 	case EACCES: case EPERM: case ECONNREFUSED: case ETIMEDOUT: case EHOSTUNREACH: case ENETUNREACH: case ENOENT:

@@ -18,10 +18,11 @@ Without `TVOS_APPS`, `install-apps.sh` installs all of our apps. `HELLO=0` leave
 
 ## Make another app from it
 
-1. Copy this directory and change the variables in `build.sh`: name, bundle ID, scene delegate, sources, icon text.
+1. Copy this directory and change the variables in `build.sh`: name, bundle ID, scene delegate, sources.
    The bundle ID has to be `org.rpi-xnu.` and the app's name.
-2. Add `directory:Name` to `ALL_TVOS_APPS` in [`../apps.sh`](../apps.sh).
-3. Build and install as above.
+2. Draw its icon in `icon.swift` ([how](../common#icons)).
+3. Add `directory:Name` to `ALL_TVOS_APPS` in [`../apps.sh`](../apps.sh).
+4. Build and install as above.
 
 [`../common`](../common) has what the build does and code to share. What it took to get an app on the Home screen is in
 [section 24 of the notebook](../../docs/TVOS-BRINGUP.md#24-an-app-of-our-own-hellotv).
