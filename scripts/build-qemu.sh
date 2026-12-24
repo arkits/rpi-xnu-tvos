@@ -16,6 +16,8 @@
 # patches/qemu-pi4-timebase.patch: the prescaler before the cores' counter, with which the loader makes it run at 24 MHz.
 # patches/qemu-pi4-film.patch: the HVS's other display lists: planes of films (YCbCr, 8 and 10 bits, in rows or columns, scaled)
 # and the interface over them, for scripts/test-video.sh; a list the hardware would not show is told: "hvs: BAD LIST".
+# patches/qemu-pi4-hevc.patch: the Pi 4's HEVC decoder, with ffmpeg's libraries behind it (tools/hevc/build.sh, made here
+# too): there when RPX_HEVC_MODEL names that library, as scripts/env.sh does if it exists.
 # patches/qemu-dma-check.patch: for tools/cachecheck: a plugin hears of every device's reads and writes of RAM, and of a
 # page's memory type; and DC by address faults on an address that is not mapped, as the hardware's does.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
@@ -60,6 +62,10 @@ fi
 if [ ! -f "$D/qemu-$V/hw/arm/rpx_hvs_planes.h" ]; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-film.patch"
 fi
+if [ ! -f "$D/qemu-$V/hw/misc/bcm2711_hevc.c" ]; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-hevc.patch"
+fi
+"$RPX_ROOT/tools/hevc/build.sh"
 mkdir -p "$D/build"; cd "$D/build"
 # --disable-pvg: apple-gfx does not build with the macOS 27 SDK (PGTask_t is obsoleted), and raspi4b has no use for it
 [ -f build.ninja ] || ../qemu-$V/configure --target-list=aarch64-softmmu --enable-hvf --disable-docs --disable-werror --disable-pvg

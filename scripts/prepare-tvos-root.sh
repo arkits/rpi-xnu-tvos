@@ -115,6 +115,11 @@ fi
 rm -rf "$HAL/HAL/TvpiAudio.driver"; cp -RX "$RPX_ROOT/build/userland/TvpiAudio.driver" "$HAL/HAL/"
 (cd "$R" && find System/Library/Audio/Plug-Ins/HAL/TvpiAudio.driver) | while read -r f; do own 0 0 "$f"; done
 
+# The Pi 4's HEVC decoder (userland/hevc; MiniHEVC in the kernel)
+"$RPX_ROOT/userland/hevc/build.sh" "$RPX_ROOT/build/userland/AVD.videodecoder" >/dev/null
+cp -X "$RPX_ROOT/build/userland/AVD.videodecoder" "$R/System/Library/VideoDecoders/"
+own 0 0 System/Library/VideoDecoders/AVD.videodecoder
+
 refresh_tvos_app_list "$R"   # LaunchServices' database, if it is without some of the apps
 
 # Files macOS leaves on a volume it mounted

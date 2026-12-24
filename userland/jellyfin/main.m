@@ -1,8 +1,8 @@
 /*
  * JellyTV: a client for Jellyfin (jellyfin.org): films, series and music of a server at home.
  *
- * Only H.264 plays on this port, by the processor, so the server converts everything else, and pictures larger than
- * the quality chosen in Settings. The sign-in's token is kept in the keychain if there is one (common/kit.m);
+ * H.264 plays on this port, by the processor, and HEVC, by the Pi 4's decoder; the server converts everything else, and
+ * pictures larger than the quality chosen in Settings. The sign-in's token is kept in the keychain if there is one (common/kit.m);
  * the password isn't kept.
  */
 #import <UIKit/UIKit.h>

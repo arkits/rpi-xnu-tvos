@@ -202,7 +202,10 @@ quoted(NSString *s)
 	    @"format": @"Jpg", @"fillWidth": @(width).stringValue, @"fillHeight": @(height).stringValue}];
 }
 
-/* What tvOS plays on this port: H.264 of 8 bits, by Apple's software decoder. HEVC, VP9 and AV1 have none. */
+/*
+ * What tvOS plays on this port: HEVC of 8 and 10 bits, on the Pi 4's own decoder, and H.264 of 8 bits, by Apple's software
+ * decoder. VP9 and AV1 have none. HDR is the server's to turn into SDR: the screen here is SDR, and nothing on the way does it.
+ */
 static NSDictionary *
 profile(int height, int bitrate)
 {
@@ -214,12 +217,16 @@ profile(int height, int bitrate)
 		@"Name": @"JellyTV",
 		@"MaxStreamingBitrate": @(bitrate), @"MaxStaticBitrate": @(bitrate), @"MusicStreamingTranscodingBitrate": @192000,
 		@"DirectPlayProfiles": @[
-			@{@"Type": @"Video", @"Container": @"mp4,m4v,mov", @"VideoCodec": @"h264", @"AudioCodec": @"aac,mp3"},
+			@{@"Type": @"Video", @"Container": @"mp4,m4v,mov", @"VideoCodec": @"hevc,h264", @"AudioCodec": @"aac,mp3"},
 			@{@"Type": @"Audio", @"Container": @"mp3"},
 			@{@"Type": @"Audio", @"Container": @"m4a,mp4", @"AudioCodec": @"aac,alac"},
 			@{@"Type": @"Audio", @"Container": @"flac"}],
 		@"TranscodingProfiles": @[
 			@{@"Type": @"Video", @"Context": @"Streaming", @"Protocol": @"hls", @"Container": @"ts", @"VideoCodec": @"h264",
+			  @"AudioCodec": @"aac", @"MaxAudioChannels": @"2", @"MinSegments": @2, @"BreakOnNonKeyFrames": @YES,
+			  @"EnableSubtitlesInManifest": @YES},
+			/* HEVC as it is, out of any file: in pieces of mp4, the only ones tvOS takes it in. What has to be converted is H.264 */
+			@{@"Type": @"Video", @"Context": @"Streaming", @"Protocol": @"hls", @"Container": @"mp4", @"VideoCodec": @"h264,hevc",
 			  @"AudioCodec": @"aac", @"MaxAudioChannels": @"2", @"MinSegments": @2, @"BreakOnNonKeyFrames": @YES,
 			  @"EnableSubtitlesInManifest": @YES},
 			@{@"Type": @"Audio", @"Context": @"Streaming", @"Protocol": @"http", @"Container": @"mp3", @"AudioCodec": @"mp3",
@@ -229,6 +236,12 @@ profile(int height, int bitrate)
 				most(@"Height", h), most(@"Width", w), most(@"VideoLevel", @"42"), most(@"VideoBitDepth", @"8"),
 				@{@"Condition": @"EqualsAny", @"Property": @"VideoProfile", @"Value": @"high|main|baseline|constrained baseline",
 				  @"IsRequired": @NO}]},
+			@{@"Type": @"Video", @"Codec": @"hevc", @"Conditions": @[
+				most(@"Height", h), most(@"Width", w), most(@"VideoLevel", @"153"), most(@"VideoBitDepth", @"10"),
+				@{@"Condition": @"EqualsAny", @"Property": @"VideoProfile", @"Value": @"main|main 10", @"IsRequired": @NO},
+				@{@"Condition": @"EqualsAny", @"Property": @"VideoRangeType", @"Value": @"SDR", @"IsRequired": @NO},
+				/* (tvOS plays a file only if its parameter sets are at its beginning) */
+				@{@"Condition": @"EqualsAny", @"Property": @"VideoCodecTag", @"Value": @"hvc1", @"IsRequired": @NO}]},
 			@{@"Type": @"VideoAudio", @"Conditions": @[most(@"AudioChannels", @"2"),
 				/* the player takes a file's first sound track: for another the server has to make a stream */
 				@{@"Condition": @"Equals", @"Property": @"IsSecondaryAudio", @"Value": @"false", @"IsRequired": @NO}]}],

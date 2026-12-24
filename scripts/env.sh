@@ -22,4 +22,8 @@ if [ -z "${QEMU:-}" ]; then
     export QEMU=qemu-system-aarch64
   fi
 fi
+# The model of the Pi's HEVC decoder for it (tools/hevc/build.sh); RPX_HEVC_MODEL= : a Pi without one
+if [ -z "${RPX_HEVC_MODEL+set}" ] && [ -f "$RPX_ROOT/build/hevc/libhevcmodel.dylib" ]; then
+  export RPX_HEVC_MODEL="$RPX_ROOT/build/hevc/libhevcmodel.dylib"
+fi
 export SWIFTC="$RPX_ROOT/deps/swift-toolchain/usr/bin/swiftc"

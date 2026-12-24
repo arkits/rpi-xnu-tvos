@@ -1,0 +1,215 @@
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -95,6 +95,7 @@
+   'bcm2835_cprman.c',
+   'bcm2835_powermgt.c',
+   'bcm2711_v3d.c',
++  'bcm2711_hevc.c',
+ ))
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -404,6 +404,17 @@
+     }
+ 
+     /*
++     * rpi-xnu: the HEVC decoder (hw/misc/bcm2711_hevc.c), interrupt SPI 98.
++     */
++    {
++        DeviceState *hevc = qdev_new("bcm2711-hevc");
++
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(hevc), &error_fatal);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(hevc), 0, 0xfeb00000, 10);
++        sysbus_connect_irq(SYS_BUS_DEVICE(hevc), 0, qdev_get_gpio_in(DEVICE(&soc->peripherals), 98));
++    }
++
++    /*
+      * rpi-xnu: the display controller (the HVS, bcm2711-hvs): its registers and display list memory, the list the
+      * firmware writes for its framebuffer, and the plane's address latched at each refresh (rpx_hvs_* above).
+      */
+--- /dev/null
++++ b/hw/misc/bcm2711_hevc.c
+@@ -0,0 +1,182 @@
++/*
++ * rpi-xnu: the BCM2711's HEVC decoder: its registers at 0xfeb00000, the interrupts' register 0x10000 after them, SPI 98.
++ * What it does with them is the model's in rpi-xnu's tools/hevc (libhevcmodel.dylib, RPX_HEVC_MODEL names the file), which
++ * decodes the pictures with ffmpeg's libavcodec, in a thread of its own. Without the model nothing answers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/rcu.h"
++#include "qemu/thread.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "system/address-spaces.h"
++#include "qom/object.h"
++#include <dlfcn.h>
++
++#define TYPE_BCM2711_HEVC "bcm2711-hevc"
++OBJECT_DECLARE_SIMPLE_TYPE(BCM2711HEVCState, BCM2711_HEVC)
++
++/* tools/hevc/model.h */
++struct hevc_model_memory {
++    void *opaque;
++    bool (*read)(void *opaque, uint64_t address, void *to, size_t n);
++    bool (*write)(void *opaque, uint64_t address, const void *from, size_t n);
++};
++struct hevc_model;
++
++#define INT_PHASE1 (1u << 0)
++#define INT_PHASE2 (1u << 4)
++#define START_PHASE1 0x6c
++#define START_PHASE2 0x8010
++
++struct BCM2711HEVCState {
++    SysBusDevice parent_obj;
++    MemoryRegion registers;
++    qemu_irq irq;
++    uint32_t interrupts;                /* 0, 4: came; 2, 6: wanted; the others as written */
++
++    struct hevc_model *model;
++    int (*model_write)(struct hevc_model *m, uint32_t address, uint32_t value);
++    uint32_t (*model_read)(struct hevc_model *m, uint32_t address);
++    QemuThread thread;
++    QemuSemaphore wanted;
++    QemuMutex lock;                     /* start[] */
++    struct { uint32_t address, value; } start[8];
++    unsigned head, tail;
++};
++
++static bool hevc_read_memory(void *opaque, uint64_t address, void *to, size_t n)
++{
++    return address_space_read(&address_space_memory, address, MEMTXATTRS_UNSPECIFIED, to, n) == MEMTX_OK;
++}
++
++static bool hevc_write_memory(void *opaque, uint64_t address, const void *from, size_t n)
++{
++    return address_space_write(&address_space_memory, address, MEMTXATTRS_UNSPECIFIED, from, n) == MEMTX_OK;
++}
++
++static void hevc_line(BCM2711HEVCState *s)
++{
++    qemu_set_irq(s->irq, (s->interrupts & 0x05) == 0x05 || (s->interrupts & 0x50) == 0x50);
++}
++
++static void *hevc_thread(void *opaque)
++{
++    BCM2711HEVCState *s = opaque;
++
++    rcu_register_thread();
++    for (;;) {
++        uint32_t address, value;
++        int over;
++
++        qemu_sem_wait(&s->wanted);
++        qemu_mutex_lock(&s->lock);
++        address = s->start[s->tail % ARRAY_SIZE(s->start)].address;
++        value = s->start[s->tail++ % ARRAY_SIZE(s->start)].value;
++        qemu_mutex_unlock(&s->lock);
++        over = s->model_write(s->model, address, value);
++        bql_lock();
++        s->interrupts |= over == 1 ? INT_PHASE1 : over == 2 ? INT_PHASE2 : 0;
++        hevc_line(s);
++        bql_unlock();
++    }
++    return NULL;
++}
++
++static uint64_t hevc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    BCM2711HEVCState *s = opaque;
++
++    if (s->model == NULL) {
++        return 0;
++    }
++    return offset == 0x10000 ? s->interrupts : offset < 0x10000 ? s->model_read(s->model, offset) : 0;
++}
++
++static void hevc_write(void *opaque, hwaddr offset, uint64_t v, unsigned size)
++{
++    BCM2711HEVCState *s = opaque;
++
++    if (s->model == NULL) {
++        return;
++    }
++    if (offset == 0x10000) {
++        if (v & 0x000ff800) {
++            fprintf(stderr, "hevc: BAD: %#x to the interrupts' register: bits 11 to 19 are to be 0\n", (uint32_t)v);
++        }
++        s->interrupts = (s->interrupts & ~(uint32_t)v & (INT_PHASE1 | INT_PHASE2)) | ((uint32_t)v & ~(INT_PHASE1 | INT_PHASE2));
++        hevc_line(s);
++    } else if (offset == START_PHASE1 || offset == START_PHASE2) {
++        qemu_mutex_lock(&s->lock);
++        if (s->head - s->tail == ARRAY_SIZE(s->start)) {
++            fprintf(stderr, "hevc: BAD: started again and again\n");
++        } else {
++            s->start[s->head % ARRAY_SIZE(s->start)].address = offset;
++            s->start[s->head++ % ARRAY_SIZE(s->start)].value = v;
++            qemu_sem_post(&s->wanted);
++        }
++        qemu_mutex_unlock(&s->lock);
++    } else if (offset < 0x10000) {
++        s->model_write(s->model, offset, v);
++    }
++}
++
++static const MemoryRegionOps hevc_ops = {
++    .read = hevc_read, .write = hevc_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4, .impl.max_access_size = 4,
++};
++
++static void hevc_realize(DeviceState *dev, Error **errp)
++{
++    BCM2711HEVCState *s = BCM2711_HEVC(dev);
++    static const struct hevc_model_memory memory = { NULL, hevc_read_memory, hevc_write_memory };
++    const char *name = getenv("RPX_HEVC_MODEL");
++    void *library = name ? dlopen(name, RTLD_NOW | RTLD_LOCAL) : NULL;
++    struct hevc_model *(*new_model)(const struct hevc_model_memory *) = library ? dlsym(library, "hevc_model_new") : NULL;
++
++    if (new_model == NULL) {
++        if (name) {
++            fprintf(stderr, "hevc: no model of the decoder: %s\n", dlerror());
++        }
++        return;
++    }
++    s->model_write = dlsym(library, "hevc_model_write");
++    s->model_read = dlsym(library, "hevc_model_read");
++    s->model = new_model(&memory);
++    qemu_mutex_init(&s->lock);
++    qemu_sem_init(&s->wanted, 0);
++    qemu_thread_create(&s->thread, "hevc", hevc_thread, s, QEMU_THREAD_DETACHED);
++}
++
++static void hevc_init(Object *obj)
++{
++    BCM2711HEVCState *s = BCM2711_HEVC(obj);
++
++    memory_region_init_io(&s->registers, obj, &hevc_ops, s, "bcm2711-hevc", 0x11000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->registers);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static void hevc_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->realize = hevc_realize;
++}
++
++static const TypeInfo hevc_info = {
++    .name = TYPE_BCM2711_HEVC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BCM2711HEVCState),
++    .instance_init = hevc_init,
++    .class_init = hevc_class_init,
++};
++
++static void hevc_register_types(void)
++{
++    type_register_static(&hevc_info);
++}
++
++type_init(hevc_register_types)

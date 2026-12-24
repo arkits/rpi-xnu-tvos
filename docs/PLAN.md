@@ -34,6 +34,9 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 
 - **Sound over HDMI, on the Pi.** The driver, the plug-in for tvOS's audio server and the 24 MHz clock it needs work in QEMU
   (section 27 of the notebook). What a real TV makes of it is the next test.
+- **HEVC on the Pi 4's decoder, on the Pi.** A kernel driver and a decoder plug-in for VideoToolbox play films in QEMU, with a
+  model of the decoder (section 28 of the notebook). If the real one doesn't pass the plug-in's self-test, the processor decodes
+  as before.
 - **Typing with a USB keyboard, on the Pi.** Works in QEMU, in our apps.
 - **A steady 60 frames a second.** What is left, by what it costs:
   - about five frames a second take 40-65 ms;
@@ -43,8 +46,8 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 **After that**
 
 - **Our apps on the real Pi.** Jellyfin, Files, YouTube Web and Debug have run in QEMU only.
-- **Video.** H.264 and HEVC play, decoded by the processor with Apple's own decoders. The Pi 4 has decoders for both in hardware;
-  each needs a kernel driver and a decoder plug-in for VideoToolbox. HEVC is first (being worked on).
+- **H.264 on the Pi 4's decoder.** The processor decodes it now, with Apple's own decoder. How well a Pi keeps up with that is
+  to be measured first.
 - **4K output.** The V3D can't draw 4K at 60 frames a second, but the display controller can scale 1080p up for free.
 - **Ethernet with interrupts.** The driver looks at the hardware every millisecond.
 

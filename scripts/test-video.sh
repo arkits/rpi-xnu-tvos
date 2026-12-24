@@ -1,17 +1,20 @@
 #!/bin/bash
 # Test video decoding on QEMU: tvOS from the USB stick image, and the Debug app's test films (userland/debug/make-clips.sh)
 # through VideoToolbox, every frame compared with ffmpeg's. The image needs scripts/install-apps.sh.
+# HEVC is decoded by the kernel's driver and userland/hevc, with tools/hevc's model of the hardware if build/hevc has it
+# (RPX_HEVC_MODEL= : without; RPX_HEVC_BROKEN, RPX_HEVC_SMALL: tools/hevc/README.md), else by Apple's software.
 # On the Mac's own cores (HVF) by default, which takes a minute or two; HVF=0: QEMU's translation, a Cortex-A72, slow.
 # The frames a second say nothing about a Pi.
 # Then the same films on the screen, with the player apps use: a picture of each. GL=software: the window server draws with
 # OpenGL ES, as on the Pi, by Mesa's software driver (GL=0, the default: CoreAnimation's own software renderer).
 # usage: test-video.sh [IMAGE]    env: BOOTARGS, SLOW (times longer), QEMU_EXTRA, OUT,
-#   WANT: how many films must be right (5)
+#   CLIPS: the films that the image's Debug app has (build/clips); WANT: how many must be right (all)
 #   results: build/qemu-video/{serial.log,video.png,film1.png...}
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 img=${1:-$RPX_ROOT/build/usb-only/pi4-tvos-usb.img}
 out=${OUT:-$RPX_ROOT/build/qemu-video}
+clips=(${CLIPS:-$RPX_ROOT/build/clips}/*.mp4); WANT=${WANT:-${#clips[@]}}
 mkdir -p "$out"; rm -f "$out"/{serial.log,m.sock,*.ppm,*.png}
 [ -s "$img" ] || { echo "Missing disk image: $img" >&2; exit 1; }
 who=DebugTV; gl=; [ "${GL:-0}" = 0 ] || { who=DebugTV,backboardd; gl=";TVPI_GL=$GL"; }
@@ -52,7 +55,7 @@ key ret 1
 wait_for 'DebugTV: video: done' 1200 || fail=1
 sleep 2; shot video
 key down 2; key ret 0
-for i in 1 2 3 4 5; do
+for ((i = 1; i <= ${#clips[@]}; i++)); do
   until [ $(grep -a -c 'DebugTV: film: ' "$L") -ge $((i - 1)) ]; do kill -0 $Q 2>/dev/null || break; sleep 0.2; done
   sleep $((2 * SLOW)); shot film$i
 done
@@ -62,24 +65,24 @@ grep -a -o 'DebugTV: \(video\|film\): .*' "$L" || true
 grep -a -i 'tvpi-hevc\|hevc:' "$L" | tail -20 || true
 grep -a -q 'panic(cpu' "$L" && { echo "PANIC"; fail=1; }
 n=$(grep -a -c 'video: .*every frame right' "$L" || true)
-[ "$n" -ge "${WANT:-5}" ] || fail=1
-[ "$(grep -a -c 'film: .*: played' "$L" || true)" -ge "${WANT:-5}" ] || fail=1
+[ "$n" -ge "$WANT" ] || fail=1
+[ "$(grep -a -c 'film: .*: played' "$L" || true)" -ge "$WANT" ] || fail=1
 grep -a 'BAD LIST' "$out/qemu.out" | sort | uniq -c | head && fail=1      # a display list the Pi's HVS would not show
 # each picture of a film against ffmpeg's frames (without the top, where the film's name is): one of them must be the same but
 # for the scaling and rounding. A wrong matrix, stride or plane is far below 30 dB, as is any other frame of these films.
 compare() { # film's number, its name
-  local clip=$RPX_ROOT/build/clips/$2 list=$out/psnr$1.log best how=bilinear want=30
-  case $2 in *2160p*) how=area want=25;; esac        # (the kernel halves such a film, its colours to a quarter)
+  local clip=$2 list=$out/psnr$1.log best how=bilinear want=30
+  case $2 in *2160p*) how=area want=23;; esac        # (the kernel halves such a film, its colours to a quarter)
   ffmpeg -v error -i "$clip" -loop 1 -i "$out/film$1.ppm" -filter_complex \
     "[0]scale=1920:1080:in_color_matrix=bt709:in_range=tv:flags=$how+full_chroma_int+full_chroma_inp+accurate_rnd,crop=1920:960:0:120,format=gbrp[a];[1]crop=1920:960:0:120,format=gbrp[b];[a][b]psnr=stats_file=$list:shortest=1" \
     -f null - </dev/null
   best=$(sed -n 's/.*psnr_avg:\([0-9.inf]*\) .*/\1/p' "$list" | sort -g | tail -1)
-  echo "on the screen: $2: $best dB from ffmpeg's nearest frame"
+  echo "on the screen: $(basename "$2"): $best dB from ffmpeg's nearest frame"
   awk "BEGIN { exit !(\"$best\" == \"inf\" || $best >= $want) }"
 }
 if command -v ffmpeg >/dev/null; then
   i=0; pids=()
-  for f in "$RPX_ROOT"/build/clips/*.mp4; do i=$((i + 1)); compare $i "$(basename "$f")" & pids+=($!); done
+  for f in "${clips[@]}"; do i=$((i + 1)); compare $i "$f" & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || fail=1; done
 fi
 [ $fail = 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }

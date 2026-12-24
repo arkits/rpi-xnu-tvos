@@ -34,11 +34,17 @@ wait_for() { # pattern timeout_s
     sleep 1
   done
 }
+changed() { # NAME BEFORE: a picture NAME, as soon as it is another one than BEFORE, or after 40 s
+  local end=$((SECONDS + 40))
+  sleep 4; shot "$1"
+  while cmp -s "$out/$1.ppm" "$out/$2.ppm" && [ $SECONDS -lt $end ]; do sleep 2; shot "$1"; done
+  sleep 3; shot "$1"              # (the end of the movement)
+}
 fail=0
 wait_for 'usbkbd: keyboard on port' 600 || fail=1
 wait_for 'HeadBoard.*created surface.*400x240' 720 || fail=1
 sleep 25; shot home
-mon 'sendkey right'; sleep 6; shot right
+mon 'sendkey right'; changed right home
 mon 'device_del kbd1'; sleep 4
 wait_for 'usbkbd: keyboard unplugged\|usbkbd: keyboard stopped' 20 || fail=1
 mon 'device_add usb-kbd,bus=usb-bus.1,port=2.1,id=kbd1'
@@ -47,7 +53,7 @@ until [ "$(grep -a -c 'usbkbd: keyboard on port' "$L")" -ge 2 ]; do
   [ $SECONDS -lt $end ] || { echo "keyboard not found again after replug"; fail=1; break; }
   sleep 1
 done
-sleep 2; mon 'sendkey right'; sleep 6; shot replug
+sleep 2; mon 'sendkey right'; changed replug right
 mon quit; wait $Q 2>/dev/null || true
 grep -a 'usbkbd:\|usbroot:' "$L"
 grep -a -q 'panic(cpu' "$L" && { echo "PANIC"; fail=1; }

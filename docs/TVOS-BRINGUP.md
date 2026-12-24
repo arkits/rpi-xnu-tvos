@@ -1597,3 +1597,77 @@ control shows it. The new test needs only a small console root and takes a minut
 Volume keys do nothing, as on an Apple TV whose TV has the volume: tvOS's own level takes 3 dB off and stays there.
 
 What the model can't show: whether a real TV takes the packets, and what the DMA's memory type does on the real bus.
+
+## 28. HEVC on the Pi 4's decoder
+
+The Pi 4 has a decoder for HEVC (Linux calls it `hevc_d`, earlier `rpivid`). tvOS now uses it for every film in HEVC of 8 or 10
+bits. It has been proved in QEMU with a model of the hardware; on a Pi it is untested as of 24 December 2026.
+
+### What the hardware does, and what it leaves to software
+
+It decodes slices: their arithmetic code (phase 1), then blocks, prediction and filters (phase 2). An interrupt ends each
+phase. Everything before a slice's data is software's: parameter sets, slice headers, which pictures are references.
+Software gives phase 1 a list of register writes in memory, and phase 2 some thirty registers.
+
+`userland/hevc/hevc.c` does that part. What the registers mean is known from Linux's driver; the code is our own.
+
+### The kernel: `MiniHEVC`
+
+`iokit/Kernel/MiniHEVC.cpp`, an IOKit service that programs open.
+
+- **The kernel owns all memory the decoder touches.** The program writes the packet and the list into memory it was given,
+  and may only read the pictures.
+- **Every command is checked and copied** (`BCM2711HEVC.h`): only registers that describe the stream, and addresses only
+  inside the packet. So a program cannot make the decoder read or write anything else.
+- Phase 1 may run out of memory for its results. It says so, gets more, and begins again.
+- The hardware is not touched until the first film. Each step of bringing it up is logged before it is done.
+- If a phase ends and no interrupt comes, the register is read instead. If a phase doesn't end within a second, the decoder is
+  given up until the next boot.
+
+Boot-args: `hevc=0` leaves it out. `hevc_break=` is for tests: 1 fails every tenth picture, 2 has no interrupts, 4 leaves out the
+caches' part.
+
+### VideoToolbox: `AVD.videodecoder`
+
+VideoToolbox loads its decoders from a fixed list of paths, in the daemon `videocodecd`. The file for Apple's own hardware
+decoder, `/System/Library/VideoDecoders/AVD.videodecoder`, is not in this tvOS image, so ours has that name and its entry point,
+`AVDRegister`. Three things about VideoToolbox, from its disassembly, make this simple:
+
+- decoders of the same format are tried in the order of their rating, and Apple's software decoder has none;
+- if a decoder refuses as a session starts, the next one is asked. **So a film the hardware can't decode plays on the
+  processor, as before**;
+- the classes a decoder is made of (`CMBaseClass`, `VTVideoDecoderClass`) begin with a version of 64 bits. With 32, CoreMedia
+  answers -12781 and VideoToolbox quietly takes the next decoder.
+
+Before the first film, the plug-in decodes two built-in films of five pictures and compares every pixel. If anything is wrong,
+it refuses all films. A picture leaves the hardware in columns of 128 bytes; another thread copies it to lines, so that the
+hardware can begin the next one.
+
+On the serial line, `hevc:` is the kernel's and `tvpi-hevc:` the plug-in's. A film on the hardware says
+`tvpi-hevc: self-test, 8 bits: 5 of 5 pictures right`, then `on the hardware`; anything else says why it is Apple's decoder.
+
+### Testing without a Pi
+
+`tools/hevc/model.c` is a model of the decoder. It turns the list back into a stream and has ffmpeg decode it, so a wrong
+register is a wrong picture. The same model runs on the Mac (`tools/hevc/run.sh`) and in QEMU (`patches/qemu-pi4-hevc.patch`).
+
+| Check | Result |
+|---|---|
+| `tools/hevc/run.sh`: 188 conformance streams and three films of ours, compared with ffmpeg and with the streams' own checksums | 176 right, 15 not for this hardware (4:2:2, 4:4:4, 12 bits, larger than 4096), none wrong |
+| the same after a seek (`SEEK=7`, `SEEK=25`), and after a seek back in a film already played (`BACK=1` too) | none wrong |
+| the lists and registers compared with what Linux's driver makes of the same streams | 9,720 pictures, every word the same |
+| `scripts/test-video.sh`: tvOS in QEMU, five films (8 and 10 bits, H.264, 4K) | every frame right; the picture on the screen too |
+| the same with a tenth of the pictures failing (`hevc_break=1`) | only those pictures are missing |
+| the same without interrupts (`hevc_break=2`) | every frame right |
+| the same with hardware that is absent, off, wrong, dead, or dies in a film (`RPX_HEVC_MODEL=`, `hevc=0`, `RPX_HEVC_BROKEN=`) | the films play on the processor |
+| the cache checker (`tools/cachecheck`) | nothing from the decoder; without the driver's cache maintenance (`hevc_break=4`) it reports 29 faults |
+| JellyTV with a Jellyfin server: HEVC out of an mkv, 60 seeks back and on, the screen looked at some 20 times a second | no wrong picture, 61 sessions on the decoder |
+
+The seeks found a fault in the model, not in the driver: after a seek back it showed plain green pictures, because
+libavcodec refuses a picture whose number it holds already. The hardware has no such rule.
+
+Two things a user meets:
+
+- **JellyTV asks for at most 480p and 2.5 Mb/s until its Settings say more.** The server turns an HEVC film above that into
+  H.264, which the processor decodes. For the hardware's sake choose 1080p.
+- H.264 remains on the processor.

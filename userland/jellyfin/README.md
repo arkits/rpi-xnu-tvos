@@ -11,6 +11,7 @@ Pi yet.
 - Continue watching, next up, libraries and search
 - Resume, sound tracks and subtitles; the server is told what was watched
 - Settings: the largest picture (360p to 1080p, 480p at first), and signing out
+  - with 480p also at most 2.5 Mb/s: what is more the server converts to H.264. For films in HEVC on the Pi 4's decoder choose 1080p
 
 ## Keys while playing
 
@@ -24,8 +25,8 @@ Pi yet.
 ## Limits
 
 - **Sound** comes out of HDMI. It was tested in QEMU with the Files app, not yet on a Pi. The volume is the TV's.
-- **Only H.264 plays**, decoded by the processor. The server converts everything else, and anything larger than the
-  height in Settings, so it has to be allowed to transcode.
+- **H.264 and HEVC play as they are**, HEVC on the Pi 4's own decoder. The server converts everything else, HDR, and
+  anything larger than the height in Settings, so it has to be allowed to transcode.
 - **Text goes in on a keyboard on the screen,** with the arrows or by typing on a USB keyboard.
 - By default a Jellyfin server keeps no position for anything under 5 minutes.
 
