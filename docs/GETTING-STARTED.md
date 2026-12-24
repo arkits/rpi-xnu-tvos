@@ -123,7 +123,8 @@ Things to know:
 - **Updating a stick** doesn't need a new image. With the stick in the Mac, `scripts/install-gl.sh /Volumes/tvOS` and
   `scripts/install-apps.sh /Volumes/tvOS` bring the libraries and the apps up to date. For a new kernel, run
   `scripts/build-usb-root.sh --boot-only` with the same `USB_BOOTARGS`, and copy `loader-usb.img` from
-  `build/usb-only/boot-partition.img` to `RPIBOOT`.
+  `build/usb-only/boot-partition.img` to `RPIBOOT`. A stick made before 24 December also needs the line
+  `hdmi_drive=2` in its `config.txt`, under `[pi4]`, for sound.
 
 More in [section 22 of the notebook](TVOS-BRINGUP.md#22-a-real-raspberry-pi-4).
 
