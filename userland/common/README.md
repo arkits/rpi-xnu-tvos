@@ -1,0 +1,40 @@
+# common
+
+What our tvOS apps share: the build, and code to use in them. Nothing here is an app.
+
+| File | What it is |
+|---|---|
+| `build-app.sh` | Builds an app. An app's `build.sh` sets a few variables and sources it. |
+| `make-icon.swift` | Draws the icon's layers and the Top Shelf pictures from two colours and a few letters. |
+| `press.h` | `press_type()`: what a press means. A keyboard's arrows and Return arrive with types of their own, not the remote's. |
+| `kit.m`, `kit.h` | A keyboard on the screen, a sign-in form, a choice, buttons, a dark window, and a place for a password or token. |
+| `player.m`, `player.h` | A video player on AVPlayer, with controls for a remote without a touch surface. |
+
+## `build-app.sh`
+
+It compiles for arm64 tvOS 26, makes the asset catalog and `Info.plist`, and signs ad hoc, which the port's kernel
+accepts: no developer account or provisioning profile is needed. It needs Xcode with the tvOS SDK.
+
+| Variable | |
+|---|---|
+| `APP`, `BUNDLE_ID`, `DISPLAY_NAME` | the program's name, `org.rpi-xnu.` and that name, the name under the icon |
+| `SCENE_DELEGATE`, `SRCS` | the scene delegate's class, the source files |
+| `ICON_TEXT`, `SHELF_TEXT` | the words on the icon and on the Top Shelf |
+| `ICON_COLORS`, `FRAMEWORKS`, `EXTRA_PLIST`, `CFLAGS_EXTRA`, `LIBS_EXTRA` | optional |
+
+If there is a `userland/local.sh`, it is sourced as well. It is not in git: it is the place for the names of your own
+servers (`FILES_SERVER`, `JELLYFIN_SERVER`).
+
+[`../hello`](../hello) is the smallest example and has the steps for a new app. [`../apps.sh`](../apps.sh) lists the apps
+that the image scripts install.
+
+## Why not the system's own
+
+- **Keyboard:** letters from a real keyboard don't reach apps on this port yet.
+- **Player:** AVKit's expects a remote's touch surface. Seek with a tolerance of zero: any other stops
+  `mediaplaybackd` in a file with a sound track.
+- **Buttons:** the system's keep an old picture of what is behind them, or are white on white. Use `plain_button()`.
+- **Keychain:** it needs the entitlements that `build-app.sh` signs in. `secret_set()` falls back to the app's preferences,
+  which anybody with the drive can read.
+
+The details are in [section 24 of the notebook](../../docs/TVOS-BRINGUP.md#24-an-app-of-our-own-hellotv).
