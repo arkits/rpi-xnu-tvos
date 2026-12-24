@@ -834,6 +834,31 @@ Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
   tried). Apple's software H.264 decoder plays that one. HEVC, VP9 and AV1 have no decoder here.
 - **JavaScript** runs in WebKit's interpreter, without the JIT, so expect the page to be slow on a Pi (not measured).
 
+#### JellyTV and FilesTV
+
+Both are built from `userland/common/kit.m` (keyboard, sign-in form, keychain) and `player.m` (AVPlayer with controls for a
+remote without a touch surface). `userland/files/tests/run.sh` and `userland/jellyfin/tests/run.sh` build the network parts
+for the Mac, to try them against a server without tvOS.
+
+- **A seek with a tolerance ends `mediaplaybackd`.** With a sound track in the file, `seekToTime:` (any tolerance but zero)
+  stops the picture, and about 12 s later the daemon's watchdog ends it (signal 5), the player failing with
+  AVFoundation -11819. Its thread waits in `FigPlaybackBossSnapTimeToIFrameWithRange` for a synchronous XPC reply from
+  another process. The reason for that isn't known. An exact seek (tolerance zero) doesn't go there and works. HLS and
+  files without sound aren't affected.
+- **Music ends as it starts.** An item with only sound runs to its end at once when the audio route has no output; a
+  film keeps its time. The player says so.
+- **Keychain:** an ad-hoc signed app gets -34018 until it has `application-identifier` and `keychain-access-groups`
+  entitlements; `build-app.sh` now signs every app with its bundle identifier there.
+- **UIKit:** `UINavigationBarAppearance` ends the app on tvOS (`setBackgroundImage:` works). System buttons keep a stale
+  picture of what is behind them, or are white on white, so ours draw their own (`plain_button`).
+- **SMB:** libsmb2 is built without CommonCrypto. Its own AES in C does encrypted shares: the Pi 4 has no AES
+  instructions, and each one in Apple's code would be a trap (section 22).
+- **Names:** Bonjour may shorten a server's name and add a number, and the plain name often isn't in DNS; `find.m` looks
+  for a server that announces a name like the one asked for.
+- **Jellyfin's streams** hold one sound track and at most one subtitle, and the server only heeds the choice if the
+  request also has the `MediaSourceId`. So another track is another stream, from the same position. By default the server keeps no
+  position for anything under 5 minutes.
+
 ## 25. The Pi 4's GPU
 
 tvOS draws the Home screen on the CPU because nothing drives the Pi 4's GPU, a Broadcom V3D 4.2 ("VideoCore VI").

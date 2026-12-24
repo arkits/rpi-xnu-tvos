@@ -2,18 +2,23 @@
 # signed (the kernel's AMFI stand-in takes ad-hoc code). scripts/prepare-tvos-root.sh installs it in /Applications.
 # Set before: APP (the bundle's and the program's name), BUNDLE_ID, DISPLAY_NAME (under the icon), SCENE_DELEGATE (class),
 #   SRCS (files beside build.sh), ICON_TEXT, SHELF_TEXT (the Top Shelf picture's).
-# May be set: FRAMEWORKS (besides UIKit and Foundation), ICON_COLORS (two of rrggbb), EXTRA_PLIST (more Info.plist keys).
+# May be set: FRAMEWORKS (besides UIKit and Foundation), ICON_COLORS (two of rrggbb), EXTRA_PLIST (more Info.plist keys),
+#   CFLAGS_EXTRA and LIBS_EXTRA (words for the compiler, before and after the sources).
 # The build.sh's argument is the bundle to make; default: build/userland/$APP.app
 set -euo pipefail
 COMMON=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
+# What is for this network only (which servers) stays out of the repository: userland/local.sh, in .gitignore, or the
+# environment. FILES_SERVER=smb://name[/share], JELLYFIN_SERVER=http://name:8096
+[ ! -f "$COMMON/../local.sh" ] || source "$COMMON/../local.sh"
 OUT=${1:-$HERE/../../build/userland/$APP.app}
 T=$(dirname "$OUT")/$APP.build; rm -rf "$OUT" "$T"; mkdir -p "$OUT" "$T"
 SDK="--sdk appletvos"; MIN=26.0
 
 fw=(); for f in UIKit Foundation ${FRAMEWORKS:-}; do fw+=(-framework "$f"); done
 src=(); for f in $SRCS; do src+=("$HERE/$f"); done
-xcrun $SDK clang -target arm64-apple-tvos$MIN -fobjc-arc -Os -Wall -Wextra "${fw[@]}" -o "$OUT/$APP" "${src[@]}"
+xcrun $SDK clang -target arm64-apple-tvos$MIN -fobjc-arc -Os -Wall -Wextra -I"$COMMON" ${CFLAGS_EXTRA:-} \
+  "${fw[@]}" -o "$OUT/$APP" "${src[@]}" ${LIBS_EXTRA:-}
 
 # The icon: a layered image stack (tvOS wants two layers at least) and the Top Shelf images, in an asset catalog
 swift "$COMMON/make-icon.swift" "$T" "$ICON_TEXT" "$SHELF_TEXT" ${ICON_COLORS:-1a73f2 7326bf} >/dev/null
@@ -85,5 +90,12 @@ PLIST
 /usr/libexec/PlistBuddy -c "Merge $T/icon.plist" "$T/Info.plist" >/dev/null
 plutil -convert binary1 -o "$OUT/Info.plist" "$T/Info.plist"
 printf 'APPL????' > "$OUT/PkgInfo"
-msg=$(codesign -f -s - --timestamp=none --generate-entitlement-der "$OUT" 2>&1) || { printf '%s\n' "$msg" >&2; exit 1; }
+# (the identifier is what the keychain files an app's secrets under; without one it refuses)
+cat > "$T/entitlements.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>application-identifier</key><string>$BUNDLE_ID</string>
+<key>keychain-access-groups</key><array><string>$BUNDLE_ID</string></array></dict></plist>
+PLIST
+msg=$(codesign -f -s - --timestamp=none --generate-entitlement-der --entitlements "$T/entitlements.plist" "$OUT" 2>&1) || { printf '%s\n' "$msg" >&2; exit 1; }
 echo "built $OUT"

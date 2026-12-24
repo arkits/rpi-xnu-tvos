@@ -2,7 +2,7 @@
 # An app is a directory here with a build.sh (see common/build-app.sh). To add one, add it to the list below.
 #   TVOS_APPS="hello debug"   only these; TVOS_APPS= none. HELLO=0, as before, leaves HelloTV out.
 
-ALL_TVOS_APPS="hello:HelloTV debug:DebugTV youtube:TubeTV"     # directory:bundle (its ID is org.rpi-xnu.BUNDLE)
+ALL_TVOS_APPS="hello:HelloTV debug:DebugTV youtube:TubeTV jellyfin:JellyTV files:FilesTV"     # directory:bundle (its ID is org.rpi-xnu.BUNDLE)
 
 tvos_app_pairs() {
   local pair

@@ -67,10 +67,10 @@ for the research, the findings and the phased plan.
 
 UIKit apps in `userland/`, listed in `userland/apps.sh`. `make-tvos-sd.sh`, `update-tvos-sd.sh` and the USB root build
 and install all of them; `TVOS_APPS="hello debug"` picks some, `TVOS_APPS=` none. `scripts/install-apps.sh IMAGE`
-puts just the apps into an image that exists. The screenshots are from QEMU with `HVF`; the two new apps have not run
-on a real Pi yet.
+puts just the apps into an image that exists. The screenshots are from QEMU with `HVF`; Jellyfin
+and Files have not run on a real Pi yet.
 
-![The Home screen with Debug, Hello and YouTube Web in front of Apple's apps](docs/tvos-apps-home.png)
+![The Home screen with Debug, Files, Hello, Jellyfin and YouTube Web in front of Apple's apps](docs/tvos-apps-home.png)
 
 **Debug** (`userland/debug`, DebugTV): system, sensors (SoC temperature, clock, throttling), buttons, screen patterns
 and a frame-rate test, processors and memory, network, sound, video decoders and WebKit, game controllers. The board's
@@ -85,6 +85,24 @@ tvOS's WebKit is built without Media Source, so YouTube can only send a plain 64
 Menu is Back; press it three times quickly to leave.
 
 ![YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)](docs/tvos-tubetv.png)
+
+**Jellyfin** (`userland/jellyfin`, JellyTV): a client for a Jellyfin server. Sign in with a name and password or with
+Quick Connect; then continue watching, next up, libraries, search, resuming, sound tracks and subtitles, and the server
+hears what was watched. H.264 up to the height in Settings (480p at first) plays as it is; the server converts anything
+else.
+
+![Jellyfin: the start page](docs/tvos-jellyfin-home.png)
+![Jellyfin: a film](docs/tvos-jellyfin-film.png)
+
+**Files** (`userland/files`, FilesTV): the files on SMB servers (Windows, Samba, a NAS), found by Bonjour or by name,
+with [libsmb2](https://github.com/sahlberg/libsmb2) (LGPL 2.1; the build downloads it). It shows pictures, text and PDFs
+and plays MP4/MOV with H.264. It only reads.
+
+![Files: a share](docs/tvos-files.png)
+
+Both: tvOS here has no decoder for HEVC, VP9 or AV1, and the port has no sound output yet, so films are silent and
+music doesn't play. Letters go in on a keyboard on the screen. `userland/local.sh` (not in git) can name your servers for
+the build: `FILES_SERVER=smb://nas` and `JELLYFIN_SERVER=nas:8096`.
 
 **Hello** (`userland/hello`, HelloTV): "Hello, world" and a button. The one to copy for a new app.
 
