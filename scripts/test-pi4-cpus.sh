@@ -29,7 +29,7 @@ for mode in smp single missing; do
   fi
   QEMU_OUT="$out" "$RPX_ROOT/scripts/qemu-run.sh" 'startup PASS\|panic(cpu' 120 "$image"
   log="$out/serial.log"
-  grep -F "loader CPU mask 0x000000000000000$mask," "$log"
+  grep -F "loader CPU mask 0x$mask," "$log"
   test "$(grep -c 'BCM2711CPU: registered CPU' "$log")" = "$count"
   grep -F 'init: startup PASS' "$log"
 done

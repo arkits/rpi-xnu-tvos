@@ -682,6 +682,14 @@ handling and filesystem, skipping the physical BCM2711 PCIe link and VL805 firmw
 on the first hardware boot). To update only the loader on a written stick, run `scripts/build-usb-root.sh
 --boot-only` and copy `loader-usb.img` from `build/usb-only/boot-partition.img` to the stick's FAT partition.
 
+### What a boot shows
+
+The serial port has everything. The screen stays black through the loader, then shows XNU's log as the serial port gets
+it (`screen_log_putc` in `pexpert/arm/pe_serial.c`; when it reaches the bottom it goes on from the top), until tvOS's
+first frame. If the loader itself fails, its message (`loader: ...`) is on the screen and the green LED blinks twice a
+second for good. The bring-up aids of the first boots (LED codes, the loader's blue console, the red status line, boot-arg
+`tvpi_hold`) are gone; the waits between LED blinks were 3 s of every boot.
+
 ### Separate USB boot drive and microSD root
 
 1. Keep a copy of the working USB console. To build a fresh local boot folder after building XNU,
