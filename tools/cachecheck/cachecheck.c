@@ -39,6 +39,8 @@
  *   GPU_DIRTY     dirty lines in memory the V3D's page table maps, when it was given work (looked at every 8th job)
  * swclean=0: cleans by set and way count for nothing (what is right only thanks to them shows).
  * noclean=1: no DC by address counts either (a control: everything that needs one must be reported).
+ * wccached=1: memory mapped "normal, not cached" counts as cached (a control for a driver that shares such memory with a
+ *           device: it must be reported, as if the driver had mapped it like all other memory).
  * The model has no evictions, so it is conservative: a report means the code
  * relies on luck (an eviction) on real hardware. Stores through Device
  * mappings of RAM (e.g. ml_io_map) are not visible to the plugin and show up
@@ -269,7 +271,7 @@ static void genet_store(unsigned cpu, uint64_t pc, uint64_t off, uint32_t v)
 }
 
 /* dma=1 */
-static bool dma_on, sw_clean = true, no_clean;
+static bool dma_on, sw_clean = true, no_clean, wc_cached;
 static uint8_t *devown;    /* lines a device wrote, not invalidated since */
 static uint64_t dev_reads, dev_writes, dev_read_bytes, dev_write_bytes, gpu_looks, gpu_pages;
 
@@ -366,7 +368,7 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *
     bool cached = v->dcached;
     if (dma_on && cached) {
         unsigned attrs = qemu_plugin_tvpi_attrs(hw);
-        cached = (attrs & 0xf0) && (attrs & 0x0f) > 4;           /* (normal memory, inner cacheable) */
+        cached = (attrs & 0xf0) && ((attrs & 0x0f) > 4 || wc_cached);    /* (normal memory, inner cacheable) */
     }
     for (uint64_t l = pa >> LINE_SHIFT; l <= (pa + size - 1) >> LINE_SHIFT; l++) {
         uint8_t m = wmask(l, pa, size);
@@ -688,6 +690,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             sw_clean = false;
         } else if (!strcmp(argv[i], "noclean=1") || !strcmp(argv[i], "noclean=on")) {
             no_clean = true;
+        } else if (!strcmp(argv[i], "wccached=1") || !strcmp(argv[i], "wccached=on")) {
+            wc_cached = true;
         } else if (!strncmp(argv[i], "max=", 4)) {
             max_reports = atoi(argv[i] + 4);
         }

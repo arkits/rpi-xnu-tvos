@@ -3,8 +3,7 @@
 # server with our plug-in (userland/audio), the kernel's driver (bsd/dev/arm/bcm_hdmi_audio.c) and its DMA, and what
 # reaches the model of the HDMI block's FIFO (patches/qemu-pi4-audio.patch), read back by tools/hdmi-audio/check.py.
 # The image needs scripts/install-gl.sh and scripts/install-apps.sh.
-# With tools/cachecheck (does the DMA read what is in RAM, and not something only a cache has?):
-#   SLOW=6 QEMU_EXTRA="-plugin tools/cachecheck/cachecheck.dylib,dma=1,log=build/cc-sound.log" scripts/test-sound.sh
+# Whether the DMA reads what is in RAM, and not something only a cache has: scripts/test-sound-dma.sh, much shorter.
 # usage: test-sound.sh [IMAGE]    results: build/qemu-sound/{serial.log,hdmi.raw,hdmi.wav,tone.png}
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

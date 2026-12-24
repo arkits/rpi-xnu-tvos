@@ -1557,11 +1557,16 @@ words at 48 kHz and writes them to `RPX_HDMI_AUDIO=FILE`) and `patches/qemu-pi4-
 | Check | Result |
 |---|---|
 | subframes: preambles, parity, channel status | 12,108,288 frames, none wrong |
-| the clock | 150364 frames in 2993 ms |
+| the clock | 2,501,402 frames in 52,037 ms: 48.07 a ms. After only 2 s it was between 37 and 59: QEMU's DMA waits when the Mac is busy, and the driver counts a wait of over half a ring as a round. On a Pi the line `hdmi-audio: ... frames in ... ms` must say 48 |
 | the tone | 2.01 s of 440.0 Hz without a click, the same on both sides |
 | tvOS's own clicks when the focus moves | there: 0.32 s each |
 | FilesTV: a film with AAC, a seek in it, an M4A, an MP3 at 44.1 kHz | all play in time, 440 Hz without a click for up to 29 s |
 | the same at 54 MHz | FAIL: no tone, or 130 clicks in it |
+| `scripts/test-sound-dma.sh`: does the DMA read what is in RAM, or something only a cache has? | nothing reported in 2,352,998 reads. With the driver's uncached mapping counted as a cached one (`wccached=1`, a control): `DEV_READ` in the ring |
+
+The first run of the cache checker, a whole boot of tvOS with the tone, was also clean, but proved nothing: the DMA
+controller's model read memory in a way the checker didn't see. It does now (`rpx_load()` in the audio patch), and the
+control shows it. The new test needs only a small console root and takes a minute and a half.
 
 Volume keys do nothing, as on an Apple TV whose TV has the volume: tvOS's own level takes 3 dB off and stays there.
 

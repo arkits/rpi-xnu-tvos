@@ -113,17 +113,31 @@
  
  /* DMA CS Control and Status bits */
  #define BCM2708_DMA_ACTIVE      (1 << 0)
-@@ -52,6 +53,66 @@
- #define BCM2708_DMA_ENABLE      0xff0 /* Global enable bits for each channel */
+@@ -53,6 +54,81 @@
  
  #define BCM2708_DMA_CS_RW_MASK  0x30ff0001 /* All RW bits in DMA_CS */
-+
+ 
 +/*
 + * rpi-xnu: the DREQ of HDMI 0's sound FIFO (10; the model is in hw/arm/raspi4b.c). Without it a chain of control blocks
 + * that plays for ever would be an endless loop. How many words the FIFO takes now:
 + */
 +#define RPX_DREQ_HDMI0          10
 +uint32_t rpx_hdmi_audio_room(void);
++
++/* As ldl_le_phys() and stl_le_phys(), but where tools/cachecheck sees them (tvpi_dma_hook in system/physmem.c) */
++static uint32_t rpx_load(BCM2835DMAState *s, hwaddr at)
++{
++    uint32_t word = 0;
++
++    address_space_rw(&s->dma_as, at, MEMTXATTRS_UNSPECIFIED, &word, 4, false);
++    return le32_to_cpu(word);
++}
++
++static void rpx_store(BCM2835DMAState *s, hwaddr at, uint32_t word)
++{
++    word = cpu_to_le32(word);
++    address_space_rw(&s->dma_as, at, MEMTXATTRS_UNSPECIFIED, &word, 4, true);
++}
 +
 +typedef struct {
 +    BCM2835DMAState *s;
@@ -146,18 +160,18 @@
 +        uint32_t room = UINT32_MAX;
 +
 +        if (!ch->loaded) {
-+            ch->ti = ldl_le_phys(&s->dma_as, ch->conblk_ad);
-+            ch->source_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 4);
-+            ch->dest_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 8);
-+            ch->txfr_len = ldl_le_phys(&s->dma_as, ch->conblk_ad + 12);
-+            ch->nextconbk = ldl_le_phys(&s->dma_as, ch->conblk_ad + 20);
++            ch->ti = rpx_load(s, ch->conblk_ad);
++            ch->source_ad = rpx_load(s, ch->conblk_ad + 4);
++            ch->dest_ad = rpx_load(s, ch->conblk_ad + 8);
++            ch->txfr_len = rpx_load(s, ch->conblk_ad + 12);
++            ch->nextconbk = rpx_load(s, ch->conblk_ad + 20);
 +            ch->loaded = true;
 +        }
 +        if (rpx_is_paced(ch->ti)) {
 +            room = rpx_hdmi_audio_room();
 +        }
 +        for (; ch->txfr_len >= 4 && room != 0; ch->txfr_len -= 4, room--) {
-+            stl_le_phys(&s->dma_as, ch->dest_ad, ldl_le_phys(&s->dma_as, ch->source_ad));
++            rpx_store(s, ch->dest_ad, rpx_load(s, ch->source_ad));
 +            ch->source_ad += ch->ti & BCM2708_DMA_S_INC ? 4 : 0;
 +            ch->dest_ad += ch->ti & BCM2708_DMA_D_INC ? 4 : 0;
 +        }
@@ -177,14 +191,18 @@
 +    ch->cs &= ~BCM2708_DMA_ACTIVE;
 +    ch->cs |= BCM2708_DMA_ISPAUSED;
 +}
- 
++
  static void bcm2835_dma_update(BCM2835DMAState *s, unsigned c)
  {
-@@ -63,6 +124,18 @@
-         return;
-     }
+     BCM2835DMAChan *ch = &s->chan[c];
+@@ -60,17 +136,29 @@
+     int16_t dst_stride, src_stride;
  
-+    if (ch->conblk_ad != 0 && (ch->loaded || rpx_is_paced(ldl_le_phys(&s->dma_as, ch->conblk_ad)))) {
+     if (!(s->enable & (1 << c))) {
++        return;
++    }
++
++    if (ch->conblk_ad != 0 && (ch->loaded || rpx_is_paced(rpx_load(s, ch->conblk_ad)))) {
 +        if (ch->pace == NULL) {
 +            RpxPace *pace = g_new0(RpxPace, 1);
 +
@@ -193,13 +211,45 @@
 +            ch->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, rpx_paced_run, pace);
 +        }
 +        timer_mod(ch->pace, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-+        return;
-+    }
-+
+         return;
+     }
+ 
      while ((s->enable & (1 << c)) && (ch->conblk_ad != 0)) {
          /* CB fetch */
-         ch->ti = ldl_le_phys(&s->dma_as, ch->conblk_ad);
-@@ -159,6 +232,7 @@
+-        ch->ti = ldl_le_phys(&s->dma_as, ch->conblk_ad);
+-        ch->source_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 4);
+-        ch->dest_ad = ldl_le_phys(&s->dma_as, ch->conblk_ad + 8);
+-        ch->txfr_len = ldl_le_phys(&s->dma_as, ch->conblk_ad + 12);
+-        ch->stride = ldl_le_phys(&s->dma_as, ch->conblk_ad + 16);
+-        ch->nextconbk = ldl_le_phys(&s->dma_as, ch->conblk_ad + 20);
++        ch->ti = rpx_load(s, ch->conblk_ad);
++        ch->source_ad = rpx_load(s, ch->conblk_ad + 4);
++        ch->dest_ad = rpx_load(s, ch->conblk_ad + 8);
++        ch->txfr_len = rpx_load(s, ch->conblk_ad + 12);
++        ch->stride = rpx_load(s, ch->conblk_ad + 16);
++        ch->nextconbk = rpx_load(s, ch->conblk_ad + 20);
+ 
+         ylen = 1;
+         if (ch->ti & BCM2708_DMA_TDMODE) {
+@@ -110,7 +198,7 @@
+                     /* Ignore reads */
+                     data = 0;
+                 } else {
+-                    data = ldl_le_phys(&s->dma_as, ch->source_ad);
++                    data = rpx_load(s, ch->source_ad);
+                 }
+                 if (ch->ti & BCM2708_DMA_S_INC) {
+                     ch->source_ad += 4;
+@@ -119,7 +207,7 @@
+                 if (ch->ti & BCM2708_DMA_D_IGNORE) {
+                     /* Ignore writes */
+                 } else {
+-                    stl_le_phys(&s->dma_as, ch->dest_ad, data);
++                    rpx_store(s, ch->dest_ad, data);
+                 }
+                 if (ch->ti & BCM2708_DMA_D_INC) {
+                     ch->dest_ad += 4;
+@@ -159,6 +247,7 @@
  {
      ch->cs = 0;
      ch->conblk_ad = 0;
