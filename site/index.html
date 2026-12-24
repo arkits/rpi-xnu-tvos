@@ -1,10 +1,10 @@
 <!-- Home page body. site/build.py wraps it in the shared header and footer. -->
 <section class="hero">
   <div class="hero-inner">
-    <p class="eyebrow hero-eyebrow reveal">Research port · XNU on BCM2711</p>
+    <p class="eyebrow hero-eyebrow reveal">Research port · tvOS 26.4 · XNU on BCM2711</p>
     <h1 class="hero-title reveal">tvOS.<br><span class="gradient-text">On a Raspberry&nbsp;Pi&nbsp;4.</span></h1>
-    <p class="hero-sub reveal">Apple's XNU kernel and the tvOS 26.4 user space, booting all the way to the Home
-      screen on a real Pi&nbsp;4 and in QEMU.</p>
+    <p class="hero-sub reveal">Apple's XNU kernel and the tvOS 26.4 user space, on a real
+      Pi&nbsp;4. One USB stick, about 30&nbsp;seconds to the Home screen, drawn by the Pi's own GPU.</p>
     <p class="hero-ctas reveal">
       <a class="btn" href="getting-started.html">Get started</a>
       <a class="link-chevron" href="bring-up.html">Read the bring-up notebook</a>
@@ -12,7 +12,7 @@
   </div>
   <div class="tv reveal">
     <div class="tv-screen">
-      <img src="img/tvos-home-apps.png" alt="The tvOS Home screen with its eleven apps, running on QEMU raspi4b"
+      <img src="img/tvos-apps-home.png" alt="The tvOS Home screen with five apps of ours in front of Apple's"
         width="1280" height="720">
     </div>
     <div class="tv-glow" aria-hidden="true"></div>
@@ -21,14 +21,14 @@
 
 <section class="stats">
   <div class="stats-inner">
-    <div class="stat reveal"><span class="stat-num">60<small>fps</small></span><span class="stat-label">Focus
-        animation under QEMU with HVF on Apple&nbsp;silicon</span></div>
-    <div class="stat reveal"><span class="stat-num">94<small>s</small></span><span class="stat-label">From QEMU
-        start to the Home screen app</span></div>
-    <div class="stat reveal"><span class="stat-num">11</span><span class="stat-label">Home screen apps from the
-        23L243 IPSW, registered and launchable</span></div>
-    <div class="stat reveal"><span class="stat-num">4</span><span class="stat-label">Cortex-A72 cores running
-        XNU on real hardware</span></div>
+    <div class="stat reveal"><span class="stat-num">30<small>s</small></span><span class="stat-label">From the kernel's
+        start to the Home screen on a Pi&nbsp;4B</span></div>
+    <div class="stat reveal"><span class="stat-num">53<small>fps</small></span><span class="stat-label">Scrolling the Home
+        screen at 1080p on the Pi. A steady 60 is the goal</span></div>
+    <div class="stat reveal"><span class="stat-num">1</span><span class="stat-label">USB&nbsp;3 stick with the firmware,
+        the loader and tvOS. No SD card</span></div>
+    <div class="stat reveal"><span class="stat-num">5</span><span class="stat-label">Apps of our own beside Apple's, from
+        Jellyfin to a file viewer</span></div>
   </div>
 </section>
 
@@ -46,7 +46,7 @@
         <p class="tile-kicker">Kernel</p>
         <h3>XNU 12377, built for BCM2711.</h3>
         <p><code>DEVELOPMENT ARM64 BCM2711</code>, built with Xcode 27.2. Four CPUs, GIC, PL011, IOKit, BSD,
-          networking and a framebuffer console, booted by an Embedded Swift loader.</p>
+          networking and drivers for the Pi, booted by an Embedded Swift loader.</p>
       </div>
       <img src="img/first-framebuffer.png" alt="XNU's first framebuffer output" loading="lazy">
     </article>
@@ -61,10 +61,10 @@
 
     <article class="tile reveal">
       <p class="tile-kicker">Graphics</p>
-      <h3>A window server without a GPU.</h3>
-      <p>backboardd draws through CoreAnimation's software renderer straight into the Pi's framebuffer, with
-        vsync refreshes faked to tvOS's liking.</p>
-      <a class="link-chevron" href="bring-up.html#10-the-window-server-drawing-without-a-gpu">Window server</a>
+      <h3>Drawn by the Pi's&nbsp;GPU.</h3>
+      <p>tvOS's window server only asks for Metal. Ours draws with OpenGL ES, through Mesa and a V3D driver written for
+        XNU.</p>
+      <a class="link-chevron" href="bring-up.html#25-the-pi-4s-gpu">The Pi 4's GPU</a>
     </article>
 
     <article class="tile tile-image reveal">
@@ -72,23 +72,23 @@
       <div class="tile-text">
         <p class="tile-kicker">Input</p>
         <h3>Your keyboard is the&nbsp;remote.</h3>
-        <p>Keys on the serial port, or a USB keyboard on a real Pi, become HID events in backboardd. Arrows move
-          focus, Return selects, Escape is Menu.</p>
+        <p>A USB keyboard, a 2.4&nbsp;GHz remote or the serial port: arrows move the focus, Return selects, Escape is
+          Menu.</p>
       </div>
     </article>
 
     <article class="tile reveal">
       <p class="tile-kicker">Networking</p>
-      <h3>DNS, NTP and HTTPS to Apple.</h3>
-      <p>A virtio-net card, <code>en0</code> in the kernel, and configd told about it.</p>
-      <a class="link-chevron" href="bring-up.html#19-networking">Networking</a>
+      <h3>Gigabit Ethernet.</h3>
+      <p>A driver for the Pi&nbsp;4's GENET controller, with DHCP, that tvOS's own Settings can read.</p>
+      <a class="link-chevron" href="bring-up.html#26-ethernet-genet-on-the-pi-4">Ethernet</a>
     </article>
 
     <article class="tile reveal">
       <p class="tile-kicker">Performance</p>
-      <h3>From four busy cores to 45%.</h3>
-      <p>Idle daemons with nothing to do were found and quieted. HVF runs the guest on the Mac's own cores.</p>
-      <a class="link-chevron" href="bring-up.html#17-performance-where-the-processors-went">Where the CPUs went</a>
+      <h3>Half the cost of every draw.</h3>
+      <p>The kernel emptied the cache that all four cores share whenever one had nothing to do. Now it doesn't.</p>
+      <a class="link-chevron" href="bring-up.html#25-the-pi-4s-gpu">How it was measured</a>
     </article>
 
     <article class="tile tile-wide tile-pi reveal">
@@ -113,11 +113,13 @@
     </article>
 
     <article class="tile tile-wide tile-dark reveal">
-      <img src="img/tvos-hello-app.png" alt="HelloTV, a UIKit app built with the tvOS SDK" loading="lazy">
+      <img src="img/tvos-jellyfin-home.png" alt="Our Jellyfin app: continue watching, next up and the libraries" loading="lazy">
       <div class="tile-text">
         <p class="tile-kicker">Apps</p>
-        <h3>An app of our own.</h3>
-        <p>HelloTV, a UIKit app built with the Xcode tvOS SDK and ad-hoc signed, opens from the Home screen.</p>
+        <h3>Apps of our own.</h3>
+        <p>Jellyfin, a viewer for network files, YouTube Web, a debug app and a Hello to copy. All UIKit, built with
+          Xcode's tvOS SDK, and tested in QEMU so far.</p>
+        <a class="link-chevron" href="getting-started.html#our-apps">Make one</a>
       </div>
     </article>
   </div>
@@ -127,14 +129,17 @@
   <div class="section-head reveal">
     <p class="eyebrow">Gallery</p>
     <h2>See it run.</h2>
+    <p class="section-sub">Screenshots from QEMU, which runs the same system as the Pi.</p>
   </div>
   <div class="gallery" tabindex="0" aria-label="Screenshots">
-    <figure class="reveal"><img src="img/tvos-home-topshelf.png" alt="" loading="lazy"><figcaption>Home screen with the Top Shelf</figcaption></figure>
-    <figure class="reveal"><img src="img/tvos-home-apps.png" alt="" loading="lazy"><figcaption>All 11 apps of the 23L243 IPSW</figcaption></figure>
-    <figure class="reveal"><img src="img/tvos-input-focus-settings.png" alt="" loading="lazy"><figcaption>Focus moving under keyboard input</figcaption></figure>
-    <figure class="reveal"><img src="img/tvos-hello-home.png" alt="" loading="lazy"><figcaption>HelloTV on the Home screen</figcaption></figure>
-    <figure class="reveal"><img src="img/tvos-preboard-recovery.png" alt="" loading="lazy"><figcaption>PreBoard's Recovery Mode, an early milestone</figcaption></figure>
-    <figure class="reveal"><img src="img/tvos-bootlogo.png" alt="" loading="lazy"><figcaption>The boot logo</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-apps-home.png" alt="Our apps on the Home screen" loading="lazy"><figcaption>Our apps on the Home screen</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-home-topshelf.png" alt="The Top Shelf" loading="lazy"><figcaption>The Top Shelf</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-jellyfin-film.png" alt="Jellyfin: a film" loading="lazy"><figcaption>Jellyfin: a film</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-files.png" alt="Files: a share on the network" loading="lazy"><figcaption>Files: a share on the network</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-debug-sensors.png" alt="Debug: what the board is doing" loading="lazy"><figcaption>Debug: what the board is doing</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-tubetv.png" alt="YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)" loading="lazy"><figcaption>YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-settings-network.png" alt="Settings, connected over Ethernet" loading="lazy"><figcaption>Settings, connected over Ethernet</figcaption></figure>
+    <figure class="reveal"><img src="img/tvos-preboard-recovery.png" alt="Recovery Mode, an early milestone" loading="lazy"><figcaption>Recovery Mode, an early milestone</figcaption></figure>
   </div>
   <div class="gallery-controls">
     <button class="gallery-btn" data-dir="-1" aria-label="Previous">‹</button>
@@ -145,21 +150,32 @@
 <section class="section section-light">
   <div class="section-head reveal">
     <p class="eyebrow">Boot path</p>
-    <h2>Power on to Home&nbsp;screen.</h2>
-    <p class="section-sub">Milestones on a real Pi&nbsp;4B, counted from the loader's <code>Entering XNU at EL1</code>.</p>
+    <h2>Kernel to Home&nbsp;screen.</h2>
+    <p class="section-sub">A real Pi&nbsp;4B on 24&nbsp;December, counted from the loader's <code>Entering XNU at EL1</code>. The Pi's firmware takes about 10&nbsp;seconds before that.</p>
   </div>
   <ol class="timeline">
-    <li class="reveal"><span class="t-time">0 s</span><span class="t-what">Embedded Swift loader enters XNU</span></li>
-    <li class="reveal"><span class="t-time">12 s</span><span class="t-what">USB stick and its HFSX partition</span></li>
-    <li class="reveal"><span class="t-time">14 s</span><span class="t-what">Apple's launchd starts</span></li>
-    <li class="reveal"><span class="t-time">17 s</span><span class="t-what">corecrypto's FIPS self-tests pass</span></li>
-    <li class="reveal"><span class="t-time">24 s</span><span class="t-what">PineBoard starts</span></li>
-    <li class="reveal"><span class="t-time">219 s</span><span class="t-what">1920×1080 surfaces, after the first boot's app scan</span></li>
-    <li class="reveal"><span class="t-time">231 s</span><span class="t-what">HeadBoard and the Home screen</span></li>
+    <li class="reveal"><span class="t-time">0 s</span><span class="t-what">The Embedded Swift loader enters XNU</span></li>
+    <li class="reveal"><span class="t-time">3 s</span><span class="t-what">The USB stick is mounted</span></li>
+    <li class="reveal"><span class="t-time">4 s</span><span class="t-what">Apple's launchd starts</span></li>
+    <li class="reveal"><span class="t-time">5 s</span><span class="t-what">corecrypto's self-tests pass, on emulated AES</span></li>
+    <li class="reveal"><span class="t-time">7 s</span><span class="t-what">PineBoard starts</span></li>
+    <li class="reveal"><span class="t-time">23 s</span><span class="t-what">The window server draws with the GPU</span></li>
+    <li class="reveal"><span class="t-time">26 s</span><span class="t-what">HeadBoard, the Home screen app, starts drawing</span></li>
+    <li class="reveal"><span class="t-time">29 s</span><span class="t-what">The Home screen moves</span></li>
   </ol>
 </section>
 
 <section class="section section-gray">
+  <div class="section-head reveal">
+    <p class="eyebrow">What's next</p>
+    <h2>Not done&nbsp;yet.</h2>
+    <p class="section-sub">Being worked on now: sound over HDMI, typing text on a USB keyboard, and a steady 60&nbsp;frames a second.
+      Metal, the App Store, Wi-Fi and Bluetooth don't work.</p>
+    <p><a class="link-chevron" href="plan.html">Read the plan</a></p>
+  </div>
+</section>
+
+<section class="section section-light">
   <div class="section-head reveal">
     <p class="eyebrow">Source</p>
     <h2>Three repositories.</h2>
@@ -167,13 +183,13 @@
   <div class="repos">
     <a class="repo reveal" href="https://github.com/arkits/rpi-xnu-tvos" target="_blank" rel="noopener">
       <span class="repo-branch">main</span><h3>rpi-xnu-tvos</h3>
-      <p>Scripts, tools, libtvpi, HelloTV and the docs. Start here.</p><span class="link-chevron">GitHub</span></a>
+      <p>Scripts, tools, our apps, what runs inside tvOS, and the docs. Start here.</p><span class="link-chevron">GitHub</span></a>
     <a class="repo reveal" href="https://github.com/arkits/xnu-on-pi/tree/rpi4-tvos" target="_blank" rel="noopener">
       <span class="repo-branch">rpi4-tvos</span><h3>xnu-on-pi</h3>
       <p>The build superproject and the Embedded Swift loader.</p><span class="link-chevron">GitHub</span></a>
     <a class="repo reveal" href="https://github.com/arkits/xnu/tree/rpi4-tvos" target="_blank" rel="noopener">
       <span class="repo-branch">rpi4-tvos</span><h3>xnu</h3>
-      <p>The kernel, with the BCM2711, tvOS and QEMU work.</p><span class="link-chevron">GitHub</span></a>
+      <p>The kernel, with the drivers for the Pi&nbsp;4 and tvOS.</p><span class="link-chevron">GitHub</span></a>
   </div>
 </section>
 
@@ -185,6 +201,7 @@
 git clone --recurse-submodules https://github.com/arkits/rpi-xnu-tvos.git rpi-xnu
 scripts/build-all.sh
 scripts/make-tvos-sd.sh
+scripts/build-qemu.sh
 HVF=1 scripts/boot-tvos.sh</code></pre>
     <p class="hero-ctas"><a class="btn" href="getting-started.html">Read the full guide</a></p>
   </div>

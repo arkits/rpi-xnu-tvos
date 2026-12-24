@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the documentation site into _site/ from README.md and docs/*.md.
+"""Build the documentation site into _site/ from site/index.html and docs/*.md.
 
     pip install markdown-it-py mdit-py-plugins
     python3 site/build.py            # writes _site/
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 OUT = ROOT / "_site"
 REPO = "https://github.com/arkits/rpi-xnu-tvos"
+URL = "https://arkits.github.io/rpi-xnu-tvos/"
 
 NAV = [
     ("index.html", "Overview"),
@@ -30,7 +31,7 @@ NAV = [
 DOC_PAGES = {
     "docs/TVOS-BRINGUP.md": "bring-up.html",
     "docs/PLAN.md": "plan.html",
-    "README.md": "getting-started.html",
+    "docs/GETTING-STARTED.md": "getting-started.html",
 }
 
 
@@ -86,6 +87,8 @@ def render(md_text, src_dir):
         body,
     )
     body = re.sub(r'<img src="([^"]+)" alt="([^"]*)" ?/?>', r'<img src="\1" alt="\2" loading="lazy">', body)
+    # GitHub needs a header row in every table; here an empty one is left out.
+    body = re.sub(r"<thead>\s*<tr>\s*(?:<th[^>]*></th>\s*)+</tr>\s*</thead>\s*", "", body)
     body = body.replace("<table>", '<div class="table-wrap"><table>').replace("</table>", "</table></div>")
     return body, toc
 
@@ -115,7 +118,8 @@ def page(name, title, description, content, body_class=""):
 <meta name="description" content="{html.escape(description)}">
 <meta property="og:title" content="{html.escape(title)}">
 <meta property="og:description" content="{html.escape(description)}">
-<meta property="og:image" content="img/tvos-home-apps.png">
+<meta property="og:image" content="{URL}img/tvos-apps-home.png">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
@@ -186,12 +190,6 @@ def src_name(page_name):
     return "README.md"
 
 
-def readme_sections():
-    text = (ROOT / "README.md").read_text()
-    parts = re.split(r"^## ", text, flags=re.M)
-    return {p.split("\n", 1)[0].strip(): "## " + p for p in parts[1:]}
-
-
 def main():
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -206,30 +204,26 @@ def main():
         page(
             "index.html",
             "rpi-xnu · tvOS on a Raspberry Pi 4",
-            "A research port of Apple's XNU kernel and the tvOS 26.4 user space to the Raspberry Pi 4 and QEMU.",
+            "A research port of Apple's XNU kernel and the tvOS 26.4 user space to the Raspberry Pi 4, drawn by its own GPU.",
             index,
             "home",
         )
     )
 
-    sec = readme_sections()
-    getting = "\n\n".join(sec[k] for k in ("Prerequisites", "Build and run", "Repositories", "Layout") if k in sec)
     (OUT / "getting-started.html").write_text(
         doc_page(
             "getting-started.html",
             "Get started",
-            "# Get started\n\n" + getting,
-            ROOT,
+            (ROOT / "docs/GETTING-STARTED.md").read_text(),
+            ROOT / "docs",
             title="Build it. Boot it.",
-            lede="Everything you need to build the kernel, the loader and a tvOS SD image on a Mac, then boot it "
-            "in QEMU or on a real Raspberry Pi 4.",
         )
     )
     (OUT / "bring-up.html").write_text(
         doc_page("bring-up.html", "Bring-up notebook", (ROOT / "docs/TVOS-BRINGUP.md").read_text(), ROOT / "docs")
     )
     (OUT / "plan.html").write_text(
-        doc_page("plan.html", "Research &amp; plan", (ROOT / "docs/PLAN.md").read_text(), ROOT / "docs")
+        doc_page("plan.html", "Plan", (ROOT / "docs/PLAN.md").read_text(), ROOT / "docs")
     )
     print(f"built {OUT.relative_to(ROOT)}/: " + ", ".join(sorted(p.name for p in OUT.glob("*.html"))))
 

@@ -1,144 +1,102 @@
-# XNU + tvOS on Raspberry Pi 4: research notes and implementation plan
+# Plan: tvOS on a Raspberry Pi 4
 
-Status as of 2026-12-11. Goal: boot Apple's XNU on a Raspberry Pi 4 (BCM2711, 4x Cortex-A72,
-VideoCore VI) and get the tvOS graphical shell (backboardd + PineBoard) on screen. QEMU's
-`raspi4b` machine is the development target.
+Where the port stands, what comes next, and the research it was built on. Status as of 24 December 2026.
 
-## 1. Prior art (what already exists)
+The first goal was to boot Apple's XNU on a Raspberry Pi 4 (BCM2711, four Cortex-A72, VideoCore VI) and to get tvOS's own
+interface on the screen. That works, on the real board, from one USB stick. The goal now is a Pi that is pleasant to use as a TV
+box: a steady 60 frames a second, sound, text from a keyboard, and video.
 
-| Project | Hardware | Kernel | Userland | UI |
-|---|---|---|---|---|
-| tansanrao/xnu-on-pi | QEMU raspi4b, real Pi 5 | xnu-12377.101.15 (macOS 26.4 cohort), `DEVELOPMENT ARM64 BCM2711/BCM2712`, 4K pages | Apple OSS built from source (dyld, Libc, libSystem, zsh, vim…) on a 16 MiB HFS+ RAM disk; custom PID 1 at `/sbin/launchd` | none: serial console only, no framebuffer, no network, no storage |
-| dvg987/twilight-xnu | Xiaomi Mi Box S 3rd gen (Amlogic S905X5M, Cortex-A55, Mali GPU) | HakiOS XNU fork + box drivers | the user's own tvOS 16.5 OTA for AppleTV6,2 (A10X, arm64) | full tvOS UI (PineBoard), Metal via MaliMetal (Metal→Vulkan bridge on Mesa PanVK), hardware video decode |
-| oosexgang/hakios-xnu-kernel | Snapdragon phones, QEMU `virt` | xnu-12377.121.6 | iOS 26/27 IPSW userland | SpringBoard home screen; **`gpu=0` uses CoreAnimation's software renderer**; reached the home screen in QEMU too |
-| Ken-u/MaliMetal | RK3588 | UniXNU | iPadOS 17 | Metal API on Vulkan (PanVK) through a `darwin-drm` libdrm shim to an IOKit user client |
+## 1. Where it stands
 
-Our base is tansanrao's work, because it already targets the exact SoC (BCM2711) and QEMU machine.
-twilight and HakiOS show which pieces Apple's GUI userland needs from a foreign kernel and board.
+| Phase | State | What there is |
+|---|---|---|
+| 0. Tools | done | Xcode 27.2, KDK 26.5, an Embedded Swift toolchain, our own QEMU build |
+| 1. XNU boots | done | four CPUs, GIC, serial port, IOKit, BSD, a `darwin#` prompt, in QEMU and on the Pi |
+| 2. tvOS's user space | done | Apple's launchd, dyld and shared cache; every boot task completes |
+| 3. Display | done | an `IOMobileFramebuffer` and `IOSurface` of ours; 1080p, shown by the Pi's display controller without a copy |
+| 4. tvOS's interface | done | PineBoard, the Home screen, Settings, input, all 11 apps of the IPSW listed, five apps of ours |
+| 5. A real Pi 4 | done | boots from a USB 3 stick; USB keyboards and remotes, Ethernet |
+| 6. The GPU | works, being made faster | a kernel driver for the V3D, Mesa, and tvOS's window server on OpenGL ES |
+| 7. A usable TV box | in progress | sound, typing, video: section 2 |
 
-## 2. Key findings that shape the plan
+Measured on a 4 GB Pi 4B on 23 and 24 December:
 
-1. **Use the Apple TV HD (AppleTV5,3, A8 "t7000") tvOS image, not the Apple TV 4K.**
-   - The A8 is ARMv8.0 like the Cortex-A72 (no LSE atomics, no PAC, plain `arm64` rather than
-     `arm64e`). A10X/A12 images may use v8.1+ instructions or arm64e.
-   - A7 and A8 are Apple's 4K-page SoCs. The Cortex-A72 has **no 16K translation granule**, which is
-     why tansanrao's kernel runs 4K pages. Userland built for A9 and later assumes 16K pages. To
-     verify once the IPSW is unpacked: the shared-cache mapping alignment and the `vm_page_size`
-     assumptions.
-   - AppleTV5,3 still receives tvOS 26: 26.4 (23L243) through 26.6.1 (23L781, currently signed).
-     **tvOS 26.4 is Darwin 25.4, the same xnu-12377.101 release as our kernel**, so the syscall,
-     Mach-trap and MIG ABIs line up.
-2. **A GPU driver isn't needed for the first UI.** CoreAnimation has a CPU renderer, and HakiOS used
-   it to reach the iOS home screen (`gpu=0`), including under QEMU TCG. QEMU raspi4b emulates
-   only the VideoCore mailbox framebuffer, so software rendering is the only option in QEMU anyway.
-3. **The kernel needs replacements for Apple's closed kexts, not just board drivers.**
-   - Display scan-out: an `IOMobileFramebuffer`-compatible service on top of the firmware
-     framebuffer (mailbox property tags `0x48003/0x48004/0x48005/0x40001`).
-   - `IOSurface`: a reimplementation, or an in-kernel subset.
-   - HID: keyboard/remote input. QEMU raspi4b has no USB keyboard on DWC2 in practice, so use the
-     UART or a virtual HID service first.
-   - Stubs that userland probes: `AppleARMPE`-style properties, `IOAcceleratorES`, AppleKeyStore,
-     SEP and NVRAM.
-4. **Code signing and AMFI.** tansanrao's config builds `CONFIG_NO_AMFI` with no code-signing
-   enforcement. Apple's tvOS binaries carry signatures and entitlements, and launchd's XPC
-   services need them parsed. Plan: keep enforcement off, but provide the entitlement-query paths
-   that launchd, xpcproxy and runningboardd call (`csops`, `CS_OPS_ENTITLEMENTS_BLOB`). HakiOS's
-   AMFI stand-in is the model.
-5. **Storage.** tvOS's system volume is several GB of APFS. Two complications:
-   - The QEMU raspi4b SD controller (SDHCI/EMMC2) has no XNU driver yet.
-   - XNU's APFS is a closed kext.
-   Options: (a) repack the needed subset of the tvOS root into HFS+ (twilight and HakiOS both
-   build their own images), or (b) a large RAM disk. Start with (b) under QEMU with `-m 2G`, which
-   is the raspi4b limit, then write an SDHCI block driver.
-6. **The host toolchain works without a full Apple-internal environment.** See §4. The KDK comes
-   from Apple's signed package via the dortania mirror (checksum and Apple signature verified).
+| | |
+|---|---|
+| From the kernel's start to the Home screen | about 30 s (four boots; the very first boot of a stick takes minutes) |
+| Scrolling the Home screen | about 53 frames a second; 19-25 in the first two seconds |
+| Moving in Settings | 23-36 frames a second; 2.3 s to open |
+| A draw call | 92 microseconds on average, 194 before the fix to the L2 cache |
 
-### Verified against the tvOS 26.4 (23L243) AppleTV5,3 IPSW (2026-12-11)
-- System volume: `043-00671-281.dmg.aea`, decrypted with `ipsw fw aea` (key from Apple's public
-  key service). 8.6 GB APFS, 7.5 GB used. Mounts natively on macOS. No cryptexes; the shared cache
-  is on the system volume.
-- `dyld_shared_cache_arm64`: plain arm64, 46 subcaches, 2389 images, 2 GB shared region at
-  0x180000000.
-- Every binary checked is `MH_MAGIC_64 ARM64 ALL` (no arm64e) with minos tvOS 26.4.
-- **No ARMv8.1+ instructions** (LSE atomics, RDM, dot-product, LDAPR, PAC) in dyld, launchd,
-  backboardd, libsystem_platform/pthread, libobjc, CoreFoundation, QuartzCore or libswiftCore:
-  0 hits in about 2.3M instructions. The scanner was validated against a host arm64e binary.
-- **Code-signature page size is 4 KiB**: launchd is 569,936 bytes with 133 code hashes. The userland
-  targets a 4K-page kernel, the same as ours. Segments are 16K-aligned, which a 4K kernel also
-  accepts.
-- System binaries are **ad-hoc signed** (platform trust comes from the trust cache), so a
-  `CONFIG_NO_AMFI` kernel needs no Apple certificate chain. Entitlements are embedded and readable.
-- Present: `/Applications/PineBoard.app`, `/usr/libexec/backboardd`, `/sbin/launchd`, 384
-  LaunchDaemons including `com.apple.Pineboard`, `backboardd`, `runningboardd`, `lsd`, `notifyd`,
-  `cfprefsd`, `logd` and `mobilegestalt`.
-- **New constraint:** the shared cache is about 2.4 GB on disk and QEMU raspi4b has 2 GiB of RAM, of
-  which XNU currently uses about 0.9 GiB. The cache can't sit on a RAM disk, so a **block-device
-  driver (EMMC2/SDHCI) moves to the start of Phase 2**, letting dyld page the cache in from the SD
-  image on demand.
+## 2. What comes next
 
-## 3. Phases
+**Now**
 
-### Phase 0: environment (done)
-- Xcode 27.2, CLT MacOSX26.5 SDK, KDK 26.5 (25F71), QEMU 11.1.4, lld/llvm-objcopy and the Swift
-  DEVELOPMENT-SNAPSHOT-2026-08-30 toolchain (Embedded Swift, for the loader).
-- Scripts: `scripts/env.sh`, `scripts/build-kernel.sh`, `scripts/build-kernel-archives.sh`.
+- **Sound over HDMI.** A driver for the Pi's HDMI audio and a plug-in for tvOS's audio server.
+- **Typing with a USB keyboard.** Its arrows and Return already work as a remote; its letters should reach text fields.
+- **A steady 60 frames a second.** What is left, by what it costs:
+  - about five frames a second take 40-65 ms;
+  - the GPU makes about 11 passes for a frame, and loading and storing tiles between them is half of its time;
+  - a new texture takes about 6 ms, which is what makes Settings slow to open.
 
-### Phase 1: XNU boots on QEMU raspi4b (done for the kernel; userland in progress)
-- [x] Build BCM2711 XNU with the Xcode 27.2 toolchain (fixes in §4).
-- [x] The loader embeds the kernel and an HFS+ root. XNU starts all 4 CPUs, GIC, PL011, IOKit,
-  BSD and MACF.
-- [x] Build the source-built Darwin runtime and zsh console root, then boot to a `darwin#` prompt:
-  `support/console-test.py --no-sockets` prints `console gate PASS`.
+**After that**
 
-### Phase 2: tvOS userland foundation (headless)
-0. SDHCI/EMMC2 block driver (IOBlockStorageDevice) so XNU can mount a large HFS+ volume from
-   QEMU's `-drive if=sd`; the same controller is used on the real Pi 4. Also extend XNU's usable
-   RAM past the VideoCore carve-out (currently only the first bank, about 0.9 GiB).
-1. Unpack the AppleTV5,3 tvOS 26.4 IPSW. Extract the system volume (APFS) with `apfs-fuse` or
-   `ipsw`. Check the shared cache: page alignment, architecture (`arm64` vs `arm64e`) and
-   instruction-set level (scan for LSE/v8.1+ opcodes).
-2. Build a root containing Apple's real `dyld`, `dyld_shared_cache_arm64`, `/usr/lib`,
-   `/System/Library/Frameworks` and `PrivateFrameworks`, plus a minimal `/sbin/launchd`
-   replacement (ours) that starts single binaries. First target: `/bin/sh`-equivalent tvOS
-   binaries and simple daemons (`notifyd`, `cfprefsd`).
-3. Kernel work, driven by what fails:
-   - commpage fields the 26.4 libSystem expects
-   - shared-region size and slide for the shared cache
-   - `CONFIG_NO_AMFI` entitlement paths
-   - `proc_info` and `sysctl` probes
-   - `hw.model`/`hw.machine` reporting AppleTV5,3
-   - device-tree `/product` properties that MobileGestalt reads
-4. Turn networking (UNIX-domain sockets) back on: launchd/XPC needs AF_UNIX. tansanrao compiled
-   sockets out.
-5. Run Apple's launchd with a trimmed `LaunchDaemons` set (twilight's job list:
-   `notifyd`, `cfprefsd`, `logd`, `runningboardd`, `backboardd`, `lsd`, `PineBoard`…).
+- **Our apps on the real Pi.** Jellyfin, Files, YouTube Web and Debug have run in QEMU only.
+- **Video.** Only H.264 plays, decoded by the processor. The Pi 4 has decoders for H.264 (V4L2 M2M on Linux) and HEVC in hardware;
+  both would need a kernel driver and a decoder plug-in for VideoToolbox.
+- **4K output.** The V3D can't draw 4K at 60 frames a second, but the display controller can scale 1080p up for free.
+- **Ethernet with interrupts.** The driver looks at the hardware every millisecond.
 
-### Phase 3: display path
-0. [x] The loader gets a 1280x720x32 framebuffer from the VideoCore firmware (mailbox channel 8,
-   `loader/Framebuffer.c`) and passes it in `boot_args.Video`. XNU's text video console draws on
-   it (QEMU `screendump`: `scripts/qemu-run.sh`). The console gate still passes.
-1. A kernel `BCM2711Framebuffer` IOService that allocates the firmware framebuffer through the
-   mailbox, publishes it to the device tree and serves an `IOMobileFramebuffer`-compatible user
-   client (swap-begin/swap-submit/swap-end, display size, vsync events through a timer).
-2. A minimal `IOSurface` implementation (create/lookup/lock with shared memory) and an
-   `IOAcceleratorES` stub, so QuartzCore picks its software renderer.
-3. Test client: a small tvOS-SDK program that uses CoreAnimation to draw a layer tree, before
-   backboardd itself.
+**Not planned, or not possible**
 
-### Phase 4: tvOS UI
-1. backboardd up with the software renderer and our framebuffer, showing a solid frame.
-2. PineBoard (the tvOS home screen): satisfy its daemons (`runningboardd`, `lsd`,
-   `containermanagerd`, `mobilegestalt`, `usermanagerd`…) as twilight does.
-3. Input: a HID event-system service fed from UART keystrokes (arrow keys, select, menu) emulating
-   the Siri remote; later USB HID on real hardware.
+- **Metal.** OpenGL ES was the shorter way: Mesa has a driver for this GPU, while Metal needs a whole implementation with a
+  shader compiler. Apps that insist on Metal don't draw.
+- **The App Store and protected video.** They need FairPlay, which needs Apple's hardware.
+- **Wi-Fi and Bluetooth.** Nobody has started on either. Setup is skipped, because it waits for a Bluetooth remote.
+- **AES and SHA in hardware.** The Pi 4's processor lacks the instructions that Apple's code uses, so the kernel emulates them. It works,
+  and it makes encryption slow.
 
-### Phase 5: real Pi 4 hardware
-- SD-card image (firmware `start4.elf` + `config.txt` + our loader), plus the EMMC2 SDHCI driver.
-- Firmware framebuffer over HDMI, which works the same way on hardware.
-- Optional: GPU acceleration via Mesa **v3dv** (Vulkan for VideoCore VI) plus a MaliMetal-style
-  Metal→Vulkan bridge and a V3D IOKit user client. This is a project in itself.
+## 3. How we test
 
-## 4. Build fixes found so far (Xcode 27.2 host)
+QEMU's `raspi4b` machine runs everything first, with models of the Pi 4's USB controller, Ethernet, display controller and GPU that
+this project added. Some things only the real board can show: whether the GPU draws the right pixels (QEMU's model draws
+nothing), how fast anything is, and mistakes with the processor's caches (QEMU has none; `tools/cachecheck` looks for
+those). So a claim here that says "on the Pi" was seen on a Pi.
+
+## 4. What made it possible
+
+1. **The Apple TV HD's tvOS, not the Apple TV 4K's.** Its A8 is ARMv8.0 like the Cortex-A72: plain `arm64`, no pointer
+   authentication, no LSE atomics. It also uses 4 KiB pages, the size our kernel runs with. Apple TV HD still gets tvOS 26.
+2. **The kernel and tvOS are of the same generation.** tvOS 26.4 is Darwin 25.4, the same xnu-12377 as Apple's published
+   source, so system calls, Mach traps and MIG interfaces line up.
+3. **The interface can be drawn without a GPU.** CoreAnimation has a renderer for the processor. It got the Home screen up long
+   before there was a GPU driver, and it is still the fallback.
+4. **Apple's closed kernel extensions can be stood in for.** HakiOS had written stand-ins for AMFI, the sandbox, IOSurface,
+   IOMobileFramebuffer, the keystore and others for the same kernel release.
+5. **CoreAnimation still has its OpenGL ES renderer.** The window server no longer asks for it, but it can be made to.
+
+### Checked in the tvOS 26.4 (23L243) image for AppleTV5,3
+
+- The system volume is 8.6 GB of APFS, decrypted with `ipsw fw aea` (the key comes from Apple's public key service). There are no cryptexes:
+  the shared cache is on the system volume.
+- `dyld_shared_cache_arm64` is plain arm64: 46 subcaches, 2,389 images, 2.4 GB on disk.
+- Every binary looked at is `arm64` with a minimum of tvOS 26.4.
+- No ARMv8.1 or later instructions in dyld, launchd, backboardd, libobjc, CoreFoundation, QuartzCore or libswiftCore: none
+  in about 2.3 million. The scan did not look for the AES and SHA instructions, which are an optional part of ARMv8.0. tvOS uses them
+  and the Pi lacks them, which stopped the first boot on the real board.
+- Code signatures use 4 KiB pages. Apple's binaries are signed ad hoc and trusted through a list, so no certificates are needed.
+
+## 5. Prior art
+
+| Project | Hardware | User space | Interface |
+|---|---|---|---|
+| [tansanrao/xnu-on-pi](https://github.com/tansanrao/xnu-on-pi) | QEMU raspi4b, Pi 5 | Apple's open source, built from source | a serial console. **Our base** |
+| [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) | Snapdragon phones, QEMU `virt` | iOS 26 and 27 | the iOS Home screen, also without a GPU. **Our kernel stand-ins and OpenGL ES layer** |
+| [dvg987/twilight-xnu](https://github.com/dvg987/twilight-xnu) | Xiaomi Mi Box S (Amlogic S905X5M) | tvOS 16.5 | the tvOS Home screen, with Metal over Vulkan |
+| Ken-u/MaliMetal | RK3588 | iPadOS 17 | Metal over Vulkan |
+
+## 6. Build fixes for an Xcode 27.2 host
+
 - No `availability.pl` in the public SDK: `bsd/sys/make_symbol_aliasing.sh` now honours
   `AVAILABILITY_PL_OVERRIDE`, pointing at `AvailabilityVersions/dst/usr/local/libexec/availability.pl`
   (built from the submodule). Commit on the `rpi4-tvos` branch of the xnu submodule.
@@ -151,12 +109,10 @@ twilight and HakiOS show which pieces Apple's GUI userland needs from a foreign 
   reuses XNU's `_SYS_PTHREAD_INTERNAL_H_` include guard). `hfs_iokit.cpp` keeps the full in-kernel
   view, or IOKit's reserved vtable slots end up undefined.
 
-## 5. Risks and open questions
-- Page size: if tvOS 26 for A8 assumes 16K anywhere, Pi 4 can't satisfy it. The Pi 5 (A76) can.
-- Performance: QEMU TCG is slow. HakiOS reports hours for the first software Metal frame.
-  CoreAnimation's CPU renderer should be far cheaper, but expect minutes per boot.
-- QEMU raspi4b memory is fixed at 2 GiB. A tvOS userland plus a RAM-disk root must fit.
-- Apple's userland expects SEP, keybag and FairPlay services. Stub or disable them, and accept that
-  protected content and App Store sign-in won't work (twilight has the same limits).
-- Legal: Apple binaries (KDK, IPSW) are used locally for research and are never redistributed.
-  Images built from them must stay local.
+## 7. Open questions
+
+- What takes the GPU's passes per frame, and can CoreAnimation be talked out of some of them?
+- Twice in QEMU the kernel stopped because time went backwards on a CPU by about a millisecond. It has never happened on a Pi.
+- tvOS downloads and unpacks assets once it is online. With emulated encryption that keeps a core busy for minutes after the first boots.
+
+Apple's binaries (the KDK and the IPSW) are used locally for research and never redistributed. Images built from them stay local too.

@@ -1,7 +1,8 @@
-# tvOS bring-up on QEMU raspi4b: lab notebook
+# tvOS bring-up on the Raspberry Pi 4: lab notebook
 
 What it takes to run Apple's tvOS 26.4 (23L243, AppleTV5,3 "J42dAP") userland on our XNU for the
-Raspberry Pi 4, in the order the problems showed up. The kernel-side stand-ins come from
+Raspberry Pi 4, in the order the problems showed up: first in QEMU's `raspi4b` machine (sections 1-21), then on
+the real board (from section 22). Each section says what was true when it was written; the [plan](PLAN.md) has where things stand now. The kernel-side stand-ins come from
 [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) (MIT/APSL), whose Darwin 26 notes
 (`Documentation/darwin26-boot.md`) were the map. Their kernel is the same xnu-12377.121.6 release as
 tansanrao's fork, so most of their patches applied as-is.
@@ -528,6 +529,9 @@ counted from the loader's `Entering XNU at EL1`: the USB stick and its HFSX part
 corecrypto's FIPS self-tests passed at 17 s, PineBoard started at 24 s, its 1920x1080 surfaces at 219 s and
 HeadBoard's at 231 s. Most of the wait is the first boot's app scan (`lsd`) under the Apple logo.
 
+By 24 December a boot of the same board takes about 30 s: launchd at 4 s, PineBoard at 7 s, the window server on the GPU at 23 s,
+HeadBoard at 26 s and the Home screen moving at 29 s. The three boots before it had HeadBoard at 28-31 s.
+
 **The first attempt died of SIGILL in launchd** (IMG_2997): `initproc failed to start`, launchd ended by signal 4.
 The Pi 4's Cortex-A72 was built without the Cryptography Extension (`ID_AA64ISAR0_EL1` = 0x10000: CRC32, no
 AES/SHA1/SHA256/PMULL). Every Apple CPU has it, tvOS's userland (corecrypto) runs `AESE` without asking, and the
@@ -657,7 +661,7 @@ In QEMU over the network, the same boot and settle time:
 
 No process died of a signal in either.
 
-Both caches are on (SCTLR_EL1 C and I). While the focus moves, the Pi draws 20-45 frames a second; the kernel's
+Both caches are on (SCTLR_EL1 C and I). While the focus moved, the Pi drew 20-45 frames a second at this point (section 25 has the GPU's numbers); the kernel's
 copy of each 1920x1080 frame took 10-11 ms at 600 MHz.
 
 ### USB-only boot: the image
@@ -861,21 +865,21 @@ for the Mac, to try them against a server without tvOS.
 
 ## 25. The Pi 4's GPU
 
-tvOS draws the Home screen on the CPU because nothing drives the Pi 4's GPU, a Broadcom V3D 4.2 ("VideoCore VI").
-The plan is OpenGL ES and not Metal: Mesa has an OpenGL ES driver for this GPU, while a Metal device is a whole
+tvOS drew the Home screen on the CPU because nothing drove the Pi 4's GPU, a Broadcom V3D 4.2 ("VideoCore VI"). Since
+12 December the GPU draws it, on the real board. The way there is OpenGL ES and not Metal: Mesa has an OpenGL ES driver for this GPU, while a Metal device is a whole
 Metal implementation with a compiler from Apple's AIR (HakiOS has one, written for the Adreno).
 
 | Piece | What it is | State |
 |---|---|---|
-| Kernel driver | `iokit/Kernel/MiniV3D.cpp`, after Linux's `drivers/gpu/drm/v3d` | works in QEMU; not yet run on a Pi |
-| A stand-in for libdrm | `userland/mesa/tvpi-drm`: Mesa's Linux requests as IOKit calls | works in QEMU |
-| Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS (`scripts/build-mesa.sh`) | works in QEMU; not yet run on a Pi |
-| A test | `userland/mesa/gltest`: draws with OpenGL ES and checks pixels | passes with Mesa's software driver |
-| EAGL | `userland/eagl`: HakiOS's `eagl.c`, CoreAnimation's OpenGL ES calls to Mesa | works in QEMU with Mesa's software driver |
-| The window server on OpenGL ES | `userland/eagl/window_server.c`: QuartzCore changed inside backboardd (below) | works in QEMU with Mesa's software driver; off unless asked for |
-| The frame into the display's surface | an IOSurface's pixels as a buffer of the V3D's (`MiniV3D`, Mesa, EAGL) | the jobs run in QEMU; not yet run on a Pi |
-| The display | a 1080p framebuffer in pages that the firmware flips between; each frame copied once, not scaled | works in QEMU |
-| The frame without any copy | the display's IOSurface shown by the HVS itself (below) | works in QEMU's HVS model; not yet run on a Pi |
+| Kernel driver | `iokit/Kernel/MiniV3D.cpp`, after Linux's `drivers/gpu/drm/v3d` | works on the Pi |
+| A stand-in for libdrm | `userland/mesa/tvpi-drm`: Mesa's Linux requests as IOKit calls | works on the Pi |
+| Mesa `v3d` | Mesa 25.0.7's driver for this GPU, built for tvOS (`scripts/build-mesa.sh`) | works on the Pi |
+| A test | `userland/mesa/gltest`: draws with OpenGL ES and checks pixels | 21 of 21 pixels right on the Pi |
+| EAGL | `userland/eagl`: HakiOS's `eagl.c`, CoreAnimation's OpenGL ES calls to Mesa | works on the Pi |
+| The window server on OpenGL ES | `userland/eagl/window_server.c`: QuartzCore changed inside backboardd (below) | works on the Pi, with the boot-arg `exec_env=backboardd:TVPI_GL=1` |
+| The frame into the display's surface | an IOSurface's pixels as a buffer of the V3D's (`MiniV3D`, Mesa, EAGL) | works on the Pi |
+| The display | a 1080p framebuffer in pages that the firmware flips between; each frame copied once, not scaled | works on the Pi; the fallback for the next one |
+| The frame without any copy | the display's IOSurface shown by the HVS itself (below) | works on the Pi |
 
 #### What tvOS 26.4's CoreAnimation can still do with OpenGL ES
 
@@ -888,7 +892,7 @@ Read off QuartzCore 1195.9 from the shared cache (`ipsw dyld extract`, `llvm-obj
   `eagl_slots.txt` for iOS 16.5. The system still has `OpenGLES.framework`.
 - The window server no longer asks for it. `CA::WindowServer::AccelServer::renderer()` calls
   `CAMetalContextCreate` and `CA::OGL::new_metal_context` and nothing else; with no Metal device it has no
-  renderer and `render_update` goes to the software path, which is what the Pi does today. The static
+  renderer and `render_update` goes to the software path, which is what the Pi did until then. The static
   `gles_new_context` is only reached from `CARenderOGLNew` (`+[CARenderer rendererWithEAGLContext:options:]`).
   In iOS 16.5, which HakiOS's EAGL was written for, the window server fell back to OpenGL ES by itself.
 
@@ -1215,8 +1219,8 @@ the frame into CoreAnimation's own surface; the second goes from there to the di
   V3D draws nothing). `gldamage=checkbad` forgets the draws, and the check must then report wrong pixels.
 - QEMU, 22 Dec: frames copied into CoreAnimation's own surface went from about 250 in 600 frames to none after the first
   600; the display copy is 55-70% of the pixels on the Home screen and 28% in Settings. 62 of 62 copies right to the
-  pixel in Settings (`WSGL_KEYS`), 48 of them partial; `checkbad` found 5 of 7 wrong. How much faster the Pi is with it
-  is not measured yet.
+  pixel in Settings (`WSGL_KEYS`), 48 of them partial; `checkbad` found 5 of 7 wrong. On the Pi (23 Dec) the picture is right and scrolling
+  was still uneven, 18-58 frames a second: the L2 cache, below, was the larger cost.
 
 **Smaller things from the same run.** Mesa hashed a SHA-1 for each shader lookup of a draw (now a plain hash), and
 opened `/dev/null` for each fence (now a duplicate descriptor). The self-test `tvpi-gltest` took 1.9 s of GPU time while
@@ -1253,8 +1257,13 @@ kernel now does nothing there on the Pi 4 and 5 (`idleflush=1`: as before).
   jobs (11.8 million pages looked at) and every instruction fetch, nothing stale; the one place reported is the poll of
   the USB event ring, which reads an event again after it has seen it.
 - `pmu=1` prints what the processor's counters say on the Pi every 10 s: instructions per cycle, L1 and L2 refills,
-  and the time of a load from 16 KB, 128 KB, 512 KB and 4 MB. How much faster the Pi is without the flush is not
-  measured yet.
+  and the time of a load from 16 KB, 128 KB, 512 KB and 4 MB.
+- **On the Pi, without the flush** (23-24 Dec): a draw call takes 92 microseconds on average over the run, not 194, and about 50
+  while the Home screen scrolls. The Home screen scrolls at about 53 frames a second and Settings at 23-36; over the whole run
+  46, against 43 before. No V3D job failed.
+- What is left: about five frames a second take 40-65 ms. The V3D makes about 11 passes for a frame, and loading and
+  storing tiles between them is half of its time. A new texture takes about 6 ms, most of them while Settings opens (2.3 s). The first two seconds
+  of scrolling run at 19-25 frames a second.
 
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
@@ -1391,7 +1400,11 @@ reached the framer, and QEMU's virtio-net, left promiscuous, hid it. Both driver
 | `nettest=1`, `nettest_http=a.b.c.d:port/path[,...]` | the self-test |
 | `genet_nosync=1` | skip the DMA cache maintenance, only to show that the checker finds it |
 
-**Not yet run on a Pi.** QEMU proves the register sequence, the rings and the DHCP client. It cannot prove:
+**On the Pi 4B** it works with the defaults: `genet: link up, 1000 Mb/s full duplex`, the board's own MAC address from the firmware,
+a DHCP lease within about 3 s, and the handover to IPConfiguration (below) in each of the last four boots. No boot-arg had to be changed.
+
+QEMU proves the register sequence, the rings and the DHCP client. This is what it could not prove before that, and where to look if a
+board behaves differently:
 - **The RGMII delays.** If the delays are wrong, the link comes up but no frame gets through: no DHCP offer,
   `rx 0` or receive errors with `genet_trace`. Linux and U-Boot do this differently. Linux runs with MAC ID mode
   on and the PHY's TX delay off; U-Boot runs with ID mode off. The default is Linux's way; `genet_rgmii=1` and
@@ -1463,7 +1476,8 @@ Network. It checks the serial log and the packet capture and takes screenshots. 
 
 ![Settings > Network over GENET in QEMU](tvos-settings-network.png)
 
-Not run on a Pi yet. On the Pi, the first boot also writes `preferences.plist` and `NetworkInterfaces.plist`
+On the Pi, the handover works as in QEMU (`a client in user space (IPConfiguration) asks for a lease on en0; the kernel's stops`),
+and the system's traffic goes through it. The Network page itself has only been looked at in QEMU. The first boot also writes `preferences.plist` and `NetworkInterfaces.plist`
 under `/private/var/preferences/SystemConfiguration` on the stick. IPConfiguration's DHCP goes through the same
 `genet_output` and receive path that already carries the system's traffic.
 
