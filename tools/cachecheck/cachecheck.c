@@ -31,6 +31,14 @@
  *                 overwrites what GENET wrote
  *   DMA_RX_STALE  a cached load from a receive buffer handed to GENET with
  *                 no DC CIVAC/IVAC of the line since: it may read old data
+ * With dma=1 (needs patches/qemu-dma-check.patch in QEMU: scripts/build-qemu.sh) every device's own accesses to RAM
+ * (xHCI, GENET, the mailbox, the V3D's lists) are checked, and memory types are the page tables' (no nc= needed):
+ *   DEV_READ      a device read a line whose newest bytes were only in a cache
+ *   DEV_WRITE     a device wrote a line that was dirty in a cache: an eviction would undo it
+ *   DEV_STALE     a cached load of a line a device wrote, with no DC CIVAC/IVAC since
+ *   GPU_DIRTY     dirty lines in memory the V3D's page table maps, when it was given work (looked at every 8th job)
+ * swclean=0: cleans by set and way count for nothing (what is right only thanks to them shows).
+ * noclean=1: no DC by address counts either (a control: everything that needs one must be reported).
  * The model has no evictions, so it is conservative: a report means the code
  * relies on luck (an eviction) on real hardware. Stores through Device
  * mappings of RAM (e.g. ml_io_map) are not visible to the plugin and show up
@@ -89,11 +97,12 @@ static FILE *out;
 static GMutex lock;
 static GHashTable *seen;
 static unsigned max_reports = 400, nreports;
-#define NKINDS 8
+#define NKINDS 12
 static uint64_t counts[NKINDS];
 static const char *kname[] = {"STALE_READ", "STALE_FETCH", "IFETCH_NOPOU",
                               "UNCACHED_OVER", "IVAC_DROP", "DMA_TX_DIRTY",
-                              "DMA_RX_DIRTY", "DMA_RX_STALE"};
+                              "DMA_RX_DIRTY", "DMA_RX_STALE", "DEV_READ",
+                              "DEV_WRITE", "DEV_STALE", "GPU_DIRTY"};
 
 typedef struct { int op, rt; uint64_t pc; } dc_t;
 enum { DC_NONE, DC_CLEAN, DC_CLEAN_POU, DC_INVAL, DC_ZVA, DC_SW_CLEAN, DC_SW_INVAL, DC_CLEAN_INVAL };
@@ -259,6 +268,69 @@ static void genet_store(unsigned cpu, uint64_t pc, uint64_t off, uint32_t v)
     }
 }
 
+/* dma=1 */
+static bool dma_on, sw_clean = true, no_clean;
+static uint8_t *devown;    /* lines a device wrote, not invalidated since */
+static uint64_t dev_reads, dev_writes, dev_read_bytes, dev_write_bytes, gpu_looks, gpu_pages;
+
+static void dma_hook(uint64_t pa, uint64_t len, bool is_write)
+{
+    __atomic_fetch_add(is_write ? &dev_writes : &dev_reads, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(is_write ? &dev_write_bytes : &dev_read_bytes, len, __ATOMIC_RELAXED);
+    if (!len || pa + len > PA_LIMIT) {
+        return;
+    }
+    for (uint64_t l = pa >> LINE_SHIFT; l <= (pa + len - 1) >> LINE_SHIFT; l++) {
+        uint64_t lo = l << LINE_SHIFT;
+        uint64_t a = pa > lo ? pa : lo, b = pa + len < lo + 64 ? pa + len : lo + 64;
+        uint8_t dirty = eff_poc(l);
+        if (is_write ? dirty != 0 : (dirty & wmask(l, a, b - a)) != 0) {
+            report(is_write ? 9 : 8, 0, 0, a, a);
+        }
+        if (is_write) {
+            devown[l] = 1;
+        }
+    }
+}
+
+/* The V3D was given a list: is anything it can reach still in a cache? */
+static uint32_t v3d_pt;
+static void v3d_store(unsigned cpu, uint64_t pc, uint64_t pa, uint32_t v)
+{
+    static unsigned jobs;
+    static GMutex one;
+
+    if (pa == 0xfec01204) {
+        v3d_pt = v;
+    } else if ((pa == 0xfec04168 || pa == 0xfec0416c) && v3d_pt && __atomic_fetch_add(&jobs, 1, __ATOMIC_RELAXED) % 8 == 0) {
+        GByteArray *b = g_byte_array_new();
+        g_mutex_lock(&one);
+        gpu_looks++;
+        for (unsigned part = 0; part < 1024; part++) {           /* 4 MB of table, 4 KB at a time */
+            g_byte_array_set_size(b, 0);
+            if (qemu_plugin_read_memory_hwaddr(((uint64_t)v3d_pt << 12) + part * 4096, b, 4096) != QEMU_PLUGIN_HWADDR_OPERATION_OK) {
+                break;
+            }
+            const uint32_t *pte = (const uint32_t *)b->data;
+            for (unsigned i = 0; i < 1024; i++) {
+                uint64_t page = (uint64_t)(pte[i] & 0xffffff) << 12;
+                if (!(pte[i] & (1u << 28)) || page >= PA_LIMIT) {
+                    continue;
+                }
+                gpu_pages++;
+                for (uint64_t l = page >> LINE_SHIFT; l < (page + 4096) >> LINE_SHIFT; l++) {
+                    if (pm[l] && eff_poc(l)) {
+                        report(11, cpu, pc, ((uint64_t)part * 1024 + i) << 12, l << LINE_SHIFT);
+                        break;
+                    }
+                }
+            }
+        }
+        g_mutex_unlock(&one);
+        g_byte_array_free(b, TRUE);
+    }
+}
+
 static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *ud)
 {
     struct qemu_plugin_hwaddr *hw = qemu_plugin_get_hwaddr(info, va);
@@ -272,6 +344,9 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *
             g_mutex_lock(&glock);
             genet_store(cpu, (uintptr_t)ud, io - genet_pa, qemu_plugin_mem_get_value(info).data.u32);
             g_mutex_unlock(&glock);
+        }
+        if (dma_on && (io >> 16) == 0xfec0 && qemu_plugin_mem_is_store(info)) {
+            v3d_store(cpu, (uintptr_t)ud, io, qemu_plugin_mem_get_value(info).data.u32);
         }
         return;
     }
@@ -288,12 +363,23 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void *
     vcpu_t *v = &vc[cpu];
     uint64_t pc = (uintptr_t)ud;
     bool store = qemu_plugin_mem_is_store(info);
+    bool cached = v->dcached;
+    if (dma_on && cached) {
+        unsigned attrs = qemu_plugin_tvpi_attrs(hw);
+        cached = (attrs & 0xf0) && (attrs & 0x0f) > 4;           /* (normal memory, inner cacheable) */
+    }
     for (uint64_t l = pa >> LINE_SHIFT; l <= (pa + size - 1) >> LINE_SHIFT; l++) {
         uint8_t m = wmask(l, pa, size);
         if (genet_pa && dmaown[l] && v->dcached && !store) {
             report(7, cpu, pc, va, pa);
         }
-        if (v->dcached) {
+        if (dma_on && cached && devown[l]) {
+            if (!store) {
+                report(10, cpu, pc, va, pa);
+            }
+            devown[l] = 0;                                        /* (once for each time a device wrote it) */
+        }
+        if (cached) {
             bool nc = false;
             for (int k = 0; k < nnc; k++) {
                 nc |= pa < nc_hi[k] && pa + size > nc_lo[k];
@@ -347,6 +433,12 @@ static void dc_cb(unsigned cpu, void *ud)
     uint64_t x = rt == 31 ? 0 : rreg(v, v->x[rt]);
     __atomic_fetch_add(&dcount[op], 1, __ATOMIC_RELAXED);
 
+    if (no_clean && op != DC_ZVA) {
+        return;
+    }
+    if ((op == DC_SW_CLEAN || op == DC_SW_INVAL) && !sw_clean) {
+        return;
+    }
     if (op == DC_SW_CLEAN || op == DC_SW_INVAL) {
         int level = (x >> 1) & 7;
         if (op == DC_SW_CLEAN) {
@@ -377,6 +469,9 @@ static void dc_cb(unsigned cpu, void *ud)
     if ((op == DC_CLEAN_INVAL || op == DC_INVAL) && dmaown) {
         dmaown[l] = 0;
     }
+    if ((op == DC_CLEAN_INVAL || op == DC_INVAL) && devown) {
+        devown[l] = 0;
+    }
     switch (op) {
     case DC_CLEAN:
     case DC_CLEAN_INVAL:
@@ -393,6 +488,9 @@ static void dc_cb(unsigned cpu, void *ud)
         break;
     case DC_ZVA:
         if (v->dcached) {
+            if (devown) {
+                devown[l] = 0;                                /* (a whole line, written: nothing stale left) */
+            }
             mark_dirty(l, 0xff, cpu, pc, x);
         } else {
             if (eff_poc(l)) {
@@ -463,14 +561,14 @@ static void tb_trans(struct qemu_plugin_tb *tb)
 
 /* Fetch check, per TB execution, only while instruction caching is off or
  * the line is not at PoU. Kept separate so it can translate in vCPU context. */
-typedef struct { uint64_t va; unsigned len; } fetch_t;
+typedef struct { uint64_t va, pa; unsigned len; } fetch_t;
 
 static void fetch_cb(unsigned cpu, void *ud)
 {
     vcpu_t *v = &vc[cpu];
     const fetch_t *f = ud;
-    uint64_t pa;
-    if (!qemu_plugin_translate_vaddr(f->va, &pa) || pa >= PA_LIMIT) {
+    uint64_t pa = f->pa;
+    if (pa >= PA_LIMIT) {
         return;
     }
     uint64_t l = pa >> LINE_SHIFT;
@@ -498,6 +596,13 @@ static void tb_trans_all(struct qemu_plugin_tb *tb, void *ud)
         f = g_new(fetch_t, 1);
         f->va = pc;
         f->len = 4;
+        /*
+         * The physical address now, not when it runs: QEMU keys translated code by physical page and runs it for every
+         * process that maps the page, wherever it does; f->va is only the first one's.
+         */
+        if (!qemu_plugin_translate_vaddr(pc, &f->pa)) {
+            f->pa = PA_LIMIT;
+        }
         qemu_plugin_register_vcpu_insn_exec_cb(insn, fetch_cb,
                                                QEMU_PLUGIN_CB_NO_REGS, f);
     }
@@ -547,6 +652,10 @@ static void at_exit(void *ud)
             " zva=%" PRIu64 " sw-clean=%" PRIu64 " sw-inval=%" PRIu64 "\n",
             dcount[DC_CLEAN], dcount[DC_CLEAN_INVAL], dcount[DC_CLEAN_POU], dcount[DC_INVAL],
             dcount[DC_ZVA], dcount[DC_SW_CLEAN], dcount[DC_SW_INVAL]);
+    if (dma_on) {
+        fprintf(out, "devices: %" PRIu64 " reads of %" PRIu64 " bytes, %" PRIu64 " writes of %" PRIu64 "; the V3D's memory looked at %"
+                PRIu64 " times, %" PRIu64 " pages\n", dev_reads, dev_read_bytes, dev_writes, dev_write_bytes, gpu_looks, gpu_pages);
+    }
     fprintf(out, "dc by VA that did not translate: %" PRIu64 "\n", xlate_fail);
     fflush(out);
 }
@@ -573,6 +682,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             caller_pc[ncaller++] = strtoull(argv[i] + 7, NULL, 0);
         } else if (!strncmp(argv[i], "genet=", 6)) {
             genet_pa = strtoull(argv[i] + 6, NULL, 0);
+        } else if (!strcmp(argv[i], "dma=1") || !strcmp(argv[i], "dma=on")) {
+            dma_on = true;
+        } else if (!strcmp(argv[i], "swclean=0") || !strcmp(argv[i], "swclean=off")) {
+            sw_clean = false;
+        } else if (!strcmp(argv[i], "noclean=1") || !strcmp(argv[i], "noclean=on")) {
+            no_clean = true;
         } else if (!strncmp(argv[i], "max=", 4)) {
             max_reports = atoi(argv[i] + 4);
         }
@@ -590,6 +705,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     dmaown = calloc(NLINES, 1);
     if (!pm || !um || !hold || !ep || !wpc || !wva || !dmaown) {
         return -1;
+    }
+    if (dma_on) {
+        devown = calloc(NLINES, 1);
+        if (!devown) {
+            return -1;
+        }
+        qemu_plugin_tvpi_dma(dma_hook);
     }
     seen = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_mutex_init(&lock);

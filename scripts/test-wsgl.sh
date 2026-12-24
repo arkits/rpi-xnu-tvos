@@ -9,6 +9,7 @@
 #   WSGL_MOVES=N    then N more moves, a key every WSGL_MOVE_S (0.5) seconds: frame rates while moving.
 #   WSGL_KEYS="..." then these keys (QEMU's names), one every WSGL_KEY_S (20) seconds.
 #   WSGL_NET=1      the Pi's Ethernet (QEMU's GENET model) on QEMU's user network, so tvOS reaches the internet.
+#   WSGL_QEMU="..." more arguments for QEMU (tools/glcost: -plugin ...).
 #   WSGL_SWITCH=1   then the key G on the serial console: backboardd again, without OpenGL ES (switched.png).
 # Results: build/qemu-wsgl/{serial.log,home.png,later.png}
 set -euo pipefail
@@ -32,7 +33,7 @@ M=$out/m.sock; L=$out/serial.log
   -serial chardev:ser0 -monitor unix:"$M",server,nowait \
   -drive if=none,id=stick,format=raw,snapshot=on,file="$img" -device usb-storage,bus=usb-bus.1,port=1,drive=stick \
   -device usb-hub,bus=usb-bus.1,port=2,id=hub1 -device usb-kbd,bus=usb-bus.1,port=2.1,id=kbd1 \
-  ${net[@]+"${net[@]}"} < /dev/null > "$out/qemu.out" 2>&1 &
+  ${net[@]+"${net[@]}"} ${WSGL_QEMU:-} < /dev/null > "$out/qemu.out" 2>&1 &
 Q=$!
 trap 'kill $Q 2>/dev/null || true' EXIT
 mon() { printf '%s\n' "$1" | nc -U -w 2 "$M" >/dev/null 2>&1 || true; }

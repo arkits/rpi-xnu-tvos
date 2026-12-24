@@ -1198,6 +1198,31 @@ earlier consistent state (fsck clean after a cut with 4,838 writes queued). The 
 when it is safe to pull the power. `usbqueue=0`: no queue. With a stick as slow in QEMU (`usbslow_us=45000`), the Home
 screen came after 394 s instead of 556.
 
+**The kernel emptied the shared L2 cache at every wait** (23 Dec). On the Pi a draw call took 207 microseconds and
+`glUseProgram` 12, far more than their instructions explain. For processors that are not Apple's, XNU's
+`platform_cache_idle_enter()` (`osfmk/arm/caches.c`) flushes the data cache "to the point of unification" before each
+WFI. Its loop (`DCACHE_SET_WAY`, `osfmk/arm64/caches_asm.s`) counts levels from 0 up to and including the number it is
+given, and it is given a count (LoUIS = 1): so it cleans and invalidates L1 and also the 1 MB L2 that all four cores
+share, about 17,000 lines, whenever any core has nothing to do. An A72 keeps its caches coherent through WFI, so the
+kernel now does nothing there on the Pi 4 and 5 (`idleflush=1`: as before).
+
+- `tools/glcost` (`run.sh IMAGE OUTDIR`, `report.py OUTDIR`) is a QEMU plugin with a model of the A72's caches and TLBs;
+  it charges each GL call its instructions and misses, cache maintenance included. Its times are estimates, good only
+  for comparing. A draw's L2 misses went from 556 to 179 and its estimated time from 108 to 58 microseconds.
+- Then `glBindTexture` was the dearest (about 96 microseconds): eagl added up all of each IOSurface each frame to see
+  whether it had changed. It now adds up one cache line in 13, and all of it when those changed or every 8th frame at
+  the latest: about 16 microseconds.
+- The flush also hid any cache maintenance a driver had forgotten. `tools/cachecheck` with
+  `dma=on,swclean=off,genet=0xfd580000` checks for that: every read and write of RAM by a device, the V3D's pages at each
+  job, uncached accesses and instruction fetches, against what the processors' caches may still hold. With
+  `noclean=on` (no cleaning counts: the control) it must report everywhere, and does.
+  Without the flush, from boot through 10 moves on the Home screen with Ethernet: 3.8 million device transfers, 348 GPU
+  jobs (11.8 million pages looked at) and every instruction fetch, nothing stale; the one place reported is the poll of
+  the USB event ring, which reads an event again after it has seen it.
+- `pmu=1` prints what the processor's counters say on the Pi every 10 s: instructions per cycle, L1 and L2 refills,
+  and the time of a load from 16 KB, 128 KB, 512 KB and 4 MB. How much faster the Pi is without the flush is not
+  measured yet.
+
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
 (`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. A second

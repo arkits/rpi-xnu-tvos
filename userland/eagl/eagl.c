@@ -251,6 +251,8 @@ struct image {
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
+	uint64_t few;                   /* (surface_changed(): the sum of a few lines of it, */
+	unsigned look_every, look_in;   /* how many frames from one whole look to the next, and to go */
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
 	uint64_t sum;                   /* ... and what it added up to */
 	GLenum to, internal, format, type;
@@ -447,6 +449,11 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
+	{
+		/* (for tools/glcost, which counts in QEMU what the call runs; to the processor a NOP) */
+		register uint64_t slot __asm__("x1") = offset;
+		__asm__ volatile("hint #100" :: "r"(slot));
+	}
 	call_began_us = now_us();
 	if (glprof_on) {
 		glprof_gl_thread();
@@ -476,6 +483,7 @@ eagl_leave(struct eagl *e, unsigned offset)
 			e->gl_most_offset = offset;
 		}
 	}
+	__asm__ volatile("hint #101");  /* (see eagl_enter()) */
 	if (slow_calls_us != 0) {
 		uint64_t now = now_us();
 
@@ -804,7 +812,36 @@ surface_shared(struct eagl *e, struct image *image)
  * if the sum has changed.
  */
 /* tvpi: what surface_changed() cost since the last report, and what it found (see frame_end()) */
-static uint64_t sums, sum_bytes, sum_us, sums_changed;
+static uint64_t sums, sum_bytes, sum_us, sums_changed, sums_few;
+
+#define LOOK_MOST       8
+
+/*
+ * One cache line in 13 of SIZE bytes added up; asked for ahead, as no prefetcher would guess them. In 11 when a row is a
+ * multiple of 13 lines: the ones looked at must move sideways from row to row, so that 13 rows see every column.
+ */
+static uint64_t
+few_of(const uint8_t *base, size_t size, size_t row)
+{
+	const size_t step = (row / 64) % 13 == 0 ? 11 * 64 : 13 * 64;
+	uint64_t lane[4] = { size, 1, 2, 3 };
+
+	for (size_t at = 0; at + 64 <= size; at += step) {
+		uint64_t w[8];
+
+		__builtin_prefetch(base + at + 6 * step);
+		memcpy(w, base + at, sizeof(w));
+		for (int i = 0; i < 4; i++) {
+			lane[i] ^= w[i] ^ (w[i + 4] << 31 | w[i + 4] >> 33);
+			lane[i] = (lane[i] << 7 | lane[i] >> 57) + 0x9e3779b97f4a7c15ull;
+		}
+	}
+	for (int i = 1; i < 4; i++) {
+		lane[0] = (lane[0] ^ lane[i]) * 0x9e3779b97f4a7c15ull;
+		lane[0] ^= lane[0] >> 29;
+	}
+	return lane[0];
+}
 
 static bool
 surface_changed(struct eagl *e, struct image *image)
@@ -819,6 +856,20 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
+	/*
+	 * tvpi: most pictures never change, and adding one up reads all of it: through the processor's caches, which the
+	 * next draws then find empty. So each frame adds up one cache line in 13 (whatever is big enough to see touches
+	 * several of those), and all of it only if those have changed,
+	 * or if it was some frames ago: after each time it was the same twice as many, up to LOOK_MOST.
+	 */
+	uint64_t few = few_of(base, size, IOSurfaceGetBytesPerRow(surface));
+
+	if (few == image->few && image->look_in > 0) {
+		image->look_in--;
+		sums_few++;
+		return false;
+	}
+	image->few = few;
 	const uint64_t sum_began = now_us();
 	sums++;
 	sum_bytes += size;
@@ -851,8 +902,11 @@ surface_changed(struct eagl *e, struct image *image)
 	}
 	sum_us += now_us() - sum_began;
 	if (sum == image->sum) {
+		image->look_every = image->look_every == 0 ? 1 : image->look_every < LOOK_MOST ? image->look_every * 2 : LOOK_MOST;
+		image->look_in = image->look_every - 1;
 		return false;
 	}
+	image->look_every = image->look_in = 0;
 	image->sum = sum;
 	sums_changed++;
 	return true;
@@ -1360,7 +1414,8 @@ frame_end(struct eagl *e, bool finished)
 	e->gl_us = e->gl_most_us = 0;
 	if (e->frames % 600 == 0 && sums != 0) {
 		say("hakios-gl: frames %u-%u: %llu surfaces added up to see whether they had changed, %llu MB in %llu us; "
-		    "%llu had\n", e->frames - 599, e->frames, sums, sum_bytes >> 20, sum_us, sums_changed);
+		    "%llu had; %llu more by a few of their lines\n", e->frames - 599, e->frames, sums, sum_bytes >> 20, sum_us,
+		    sums_changed, sums_few);
 		say("hakios-gl: frames %u-%u: %u frames into the display by the GPU (%u of them before the frame's end), %u refused\n",
 		    e->frames - 599, e->frames, tvpi_gl_copies, tvpi_gl_copies_before_end, tvpi_gl_copies_refused);
 		say("hakios-gl: frames %u-%u: %llu.%llu of %llu.%llu megapixels copied for the display in %llu boxes; %u frames copied into "
@@ -1371,7 +1426,7 @@ frame_end(struct eagl *e, bool finished)
 		display_pixels = display_whole = display_boxes = 0;
 		mirrors_made = mirrors_left = mirrors_unshown = mirrors_new = unshown_most = 0;
 		tvpi_gl_copies = tvpi_gl_copies_before_end = tvpi_gl_copies_refused = 0;
-		sums = sum_bytes = sum_us = sums_changed = 0;
+		sums = sum_bytes = sum_us = sums_changed = sums_few = 0;
 	}
 	if (e->frames == 30 || e->frames % 100 == 0) {
 		summary(e);
@@ -4726,6 +4781,14 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 	say("hakios-gl: an OpenGL ES %lu context for CoreAnimation, by %s: %s; %s; shaders %s\n", api, hakios_gl_library(),
 	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
 	    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+	{
+		Dl_info ours, theirs;
+
+		/* (what tools/glcost and a crash's addresses are read with) */
+		if (dladdr((const void *)eagl_enter, &ours) && dladdr((const void *)glDrawElements, &theirs)) {
+			say("hakios-gl: libtvpi-gl at %p, Mesa at %p\n", ours.dli_fbase, theirs.dli_fbase);
+		}
+	}
 	return self;
 }
 
@@ -4840,6 +4903,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	image->wrapped = IOSurfaceGetPixelFormat(surface) == 0;
 	began = now_us();
 	if (!surface_shared(e, image)) {
+		image->look_every = image->look_in = 0;
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}
@@ -4900,6 +4964,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	 */
 	began = now_us();
 	if (surface_mirrored(e, image) || !surface_shared(e, image)) {
+		image->look_every = image->look_in = 0;
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}

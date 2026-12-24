@@ -1,0 +1,130 @@
+diff -ru a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+--- a/accel/tcg/cputlb.c	2026-12-23 15:15:14
++++ b/accel/tcg/cputlb.c	2026-12-23 15:32:23
+@@ -1587,6 +1587,7 @@
+ 
+     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+     data->phys_addr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
++    data->attrs = full->extra.arm.pte_attrs;    /* rpi-xnu: qemu_plugin_tvpi_attrs() */
+ 
+     /* We must have an iotlb entry for MMIO */
+     if (full->slow_flags[access_type] & TLB_MMIO) {
+diff -ru a/include/plugins/qemu-plugin.h b/include/plugins/qemu-plugin.h
+--- a/include/plugins/qemu-plugin.h	2026-12-23 15:15:14
++++ b/include/plugins/qemu-plugin.h	2026-12-23 15:32:23
+@@ -734,6 +734,15 @@
+ QEMU_PLUGIN_API
+ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr);
+ 
++/* rpi-xnu: an Arm access's memory type, as MAIR_EL1 has it */
++QEMU_PLUGIN_API
++unsigned qemu_plugin_tvpi_attrs(const struct qemu_plugin_hwaddr *haddr);
++
++/* rpi-xnu: HOOK is told of every access a device makes to RAM */
++QEMU_PLUGIN_API
++void qemu_plugin_tvpi_dma(void (*hook)(uint64_t pa, uint64_t len, bool is_write));
++
++
+ /*
+  * Returns a string representing the device. The string is valid for
+  * the lifetime of the plugin.
+diff -ru a/include/qemu/plugin-memory.h b/include/qemu/plugin-memory.h
+--- a/include/qemu/plugin-memory.h	2026-12-23 15:15:14
++++ b/include/qemu/plugin-memory.h	2026-12-23 15:32:23
+@@ -12,6 +12,7 @@
+ #include "exec/hwaddr.h"
+ 
+ struct qemu_plugin_hwaddr {
++    uint8_t attrs;
+     bool is_io;
+     bool is_store;
+     hwaddr phys_addr;
+diff -ru a/plugins/api-system.c b/plugins/api-system.c
+--- a/plugins/api-system.c	2026-12-23 15:15:14
++++ b/plugins/api-system.c	2026-12-23 15:32:23
+@@ -72,6 +72,18 @@
+     return haddr->is_io;
+ }
+ 
++/* rpi-xnu: an Arm access's memory type, as MAIR has it (0x44: normal, not cached) */
++unsigned qemu_plugin_tvpi_attrs(const struct qemu_plugin_hwaddr *haddr)
++{
++    return haddr->attrs;
++}
++
++extern void (*tvpi_dma_hook)(uint64_t pa, uint64_t len, bool is_write);
++void qemu_plugin_tvpi_dma(void (*hook)(uint64_t pa, uint64_t len, bool is_write))
++{
++    tvpi_dma_hook = hook;
++}
++
+ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr)
+ {
+     if (haddr) {
+diff -ru a/system/physmem.c b/system/physmem.c
+--- a/system/physmem.c	2026-12-23 15:15:14
++++ b/system/physmem.c	2026-12-23 15:32:23
+@@ -3227,6 +3227,19 @@
+     return false;
+ }
+ 
++/*
++ * rpi-xnu: told of every access a device makes to the machine's RAM (tools/cachecheck, which sets it with
++ * qemu_plugin_tvpi_dma(), checks that what it reads is in memory and not only in a processor's cache).
++ */
++void (*tvpi_dma_hook)(uint64_t pa, uint64_t len, bool is_write);
++
++static inline void tvpi_dma(MemoryRegion *mr, hwaddr at, hwaddr len, bool is_write)
++{
++    if (unlikely(tvpi_dma_hook != NULL) && memory_region_is_ram(mr) && memory_region_size(mr) >= (1ULL << 30)) {
++        tvpi_dma_hook(at, len, is_write);
++    }
++}
++
+ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
+                                                 const uint8_t *buf,
+                                                 hwaddr len, hwaddr mr_addr,
+@@ -3270,6 +3283,7 @@
+         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
+                                                false, true);
+ 
++        tvpi_dma(mr, mr_addr, *l, true);
+         memmove(ram_ptr, buf, *l);
+         invalidate_and_set_dirty(mr, mr_addr, *l);
+ 
+@@ -3363,6 +3377,7 @@
+         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
+                                                false, false);
+ 
++        tvpi_dma(mr, mr_addr, *l, false);
+         memcpy(buf, ram_ptr, *l);
+ 
+         return MEMTX_OK;
+@@ -3763,6 +3778,7 @@
+     *plen = flatview_extend_translation(fv, addr, len, mr, xlat,
+                                         l, is_write, attrs);
+     fuzz_dma_read_cb(addr, *plen, mr);
++    tvpi_dma(mr, xlat, *plen, is_write);
+     return qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
+ }
+ 
+diff -ru a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+--- a/target/arm/tcg/translate-a64.c	2026-12-23 15:28:22
++++ b/target/arm/tcg/translate-a64.c	2026-12-23 15:32:23
+@@ -3095,6 +3095,16 @@
+     case 0:
+         break;
+     case ARM_CP_NOP:
++#ifndef CONFIG_USER_ONLY
++        /*
++         * rpi-xnu: DC IVAC, CVAC, CVAU and CIVAC do nothing to QEMU's memory, but they translate their address, and
++         * fault when it is not mapped: a kernel's flush of a mapping not entered yet enters it, as on hardware.
++         */
++        if (crn == 7 && op2 == 1 && !isread &&
++            ((op1 == 0 && crm == 6) || (op1 == 3 && (crm == 10 || crm == 11 || crm == 14)))) {
++            gen_probe_access(s, clean_data_tbi(s, cpu_reg(s, rt)), MMU_DATA_LOAD, MO_8);
++        }
++#endif
+         return;
+     case ARM_CP_NZCV:
+         tcg_rt = cpu_reg(s, rt);
