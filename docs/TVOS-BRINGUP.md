@@ -685,6 +685,26 @@ In QEMU over the network, the same boot and settle time:
 
 No process died of a signal in either.
 
+**The loops where the time goes are done at once** (24 December, `bcm2711_crypto_fast.h`). There are five: corecrypto's
+AES-GCM in both directions (all of HTTPS), SHA1 and SHA256, and libz's CRC32. At the top of each loop only a few registers
+still matter, so the kernel works out what they will hold after all but the last turn with ordinary C, and the interpreter
+does the last turn. Apple's files stay as they are. A loop is known by a hash of all its instructions: another tvOS's
+corecrypto would run as before, slower. At most 64 KB is done per trap. AESE and AESMC are now one step everywhere.
+
+`tools/cryptoemu-test/run.sh` runs the functions whole, up to 200 KB at a time, three ways: on the Mac's CPU, in the
+interpreter, and with these loops. Memory, results and registers are the same, also when a page of the data is missing
+half-way. The speeds below are this Mac's, only good for comparing; the Pi's are not measured yet.
+
+| | one by one | the loops at once |
+|---|---|---|
+| AES-128-GCM, 16 KB | 34 MB/s | 197 MB/s |
+| SHA256, 4 KB | 49 MB/s | 262 MB/s |
+| SHA1, 4 KB | 52 MB/s | 331 MB/s |
+| CRC32, 4 KB | 182 MB/s | 1,966 MB/s |
+
+The boot-arg `bcm2711_ce_run=2` turns the loops off, `=1` the whole interpreter.
+In QEMU, online (`WSGL_NET=1 SETTLE=400 scripts/test-wsgl.sh`), tvOS fetched, checked and unpacked its assets with them.
+
 Both caches are on (SCTLR_EL1 C and I). While the focus moved, the Pi drew 20-45 frames a second at this point (section 25 has the GPU's numbers); the kernel's
 copy of each 1920x1080 frame took 10-11 ms at 600 MHz.
 
@@ -1058,12 +1078,14 @@ A film's pictures reach the display driver as they left the decoder: a swap with
 (see-through where the film is) and under it a surface of two planes, `420v` or for 10 bits `x420`. The processor would
 have to convert, scale and blend 2 million pixels 24 to 60 times a second; the HVS does all of it while it reads them.
 
-- The driver (`filmOf`, `filmCopy`, `filmShow`) copies the picture into one of three buffers of its own below 1 GB, then
-  writes a list of two planes and an end into the list memory above the firmware's, and points the channel at it. After
+- A picture from the Pi's HEVC decoder is shown from where the decoder wrote it
+  ([below](#pictures-shown-where-they-were-decoded)). Any other the driver (`filmOf`, `filmCopy`, `filmShow`) copies into one
+  of three buffers of its own below 1 GB. Then it writes a list of two planes and an end into the list memory above the firmware's, and points the channel at it. After
   the film, or when a swap has more in it than that, the channel goes back to the firmware's list.
 - `BCM2711Film.h` makes the words: YCbCr in rows for 8 bits, in columns of 128 bytes (three 10-bit samples a word) for 10;
-  the conversion (BT.709 above 576 lines, else BT.601), the scaler's filter, its line memory. Pictures larger than
-  1920x1088 are halved by the copy.
+  the conversion (BT.709 above 576 lines, else BT.601), the scaler's filter, its line memory. A 4K picture
+  on a 1080p screen is made smaller by the HVS too. If the HVS turns out too slow for that, the driver sees it and halves the
+  pictures as it copies them from then on.
 - CoreAnimation takes 1920x1200 as the largest layer of a display that names no limit, and sends anything larger through
   Apple's memory scaler, which isn't there: `backboardd` died at the first 4K picture. The driver now says 4096
   (`IOMFBMaxSrcPixels`).
@@ -1075,6 +1097,24 @@ have to convert, scale and blend 2 million pixels 24 to 60 times a second; the H
 (`patches/qemu-pi4-film.patch`). `scripts/test-video.sh` plays the Debug app's films in tvOS: every decoded frame against
 ffmpeg's by its CRC, and pictures of the screen against ffmpeg's frames. Decoders seen working in QEMU, in Apple's
 software: H.264, HEVC (8 and 10 bits, to 4K). There is one for AV1 too, which nobody has tried.
+
+#### 4K output
+
+With two lines in `config.txt` the Pi sends 3840x2160 at 60 Hz: `hdmi_enable_4kp60=1` and `hdmi_mode=97` in place of 16.
+`scripts/build-usb-root.sh` writes such a file, `build/usb-only/config-4k.txt`, beside the normal one. It works in QEMU
+(24 December 2026) and is untested on a Pi.
+
+- **tvOS still draws 1920x1080**, which is what this GPU can do 60 times a second. The firmware's plane makes that larger, and
+  the kernel now also finds a plane that is scaled (`hvsFind`), so pages are flipped as before.
+- **Films get all of the TV's pixels**, with the interface over them made larger. A 4K film is shown pixel for pixel.
+- As it starts, the kernel reads what the TV says of itself (EDID, by the firmware; `BCM2711Screen.h`) and logs a line:
+  `screen: 'NAME', likes ... 4K at 60 Hz: yes`. **Look for that `yes` with the normal `config.txt` before using the other.**
+  Many TVs want an "enhanced" or "UHD colour" setting on for the HDMI port first.
+- 4K at 60 Hz needs the port next to USB-C and a cable for 18 Gb/s.
+- What QEMU can't tell: how the real firmware writes its list at 4K. If the kernel does not recognise it, the firmware flips
+  the pages and films are drawn by the processor; the `HVS:` lines then hold the list.
+
+`RPX_HVS_SCREEN=3840x2160 scripts/test-video.sh` tests it (`patches/qemu-pi4-screen.patch`; `RPX_EDID=FILE`: the TV's description).
 
 ### The kernel driver
 
@@ -1640,11 +1680,31 @@ decoder, `/System/Library/VideoDecoders/AVD.videodecoder`, is not in this tvOS i
   answers -12781 and VideoToolbox quietly takes the next decoder.
 
 Before the first film, the plug-in decodes two built-in films of five pictures and compares every pixel. If anything is wrong,
-it refuses all films. A picture leaves the hardware in columns of 128 bytes; another thread copies it to lines, so that the
-hardware can begin the next one.
+it refuses all films. A picture leaves the hardware in columns of 128 bytes.
 
 On the serial line, `hevc:` is the kernel's and `tvpi-hevc:` the plug-in's. A film on the hardware says
 `tvpi-hevc: self-test, 8 bits: 5 of 5 pictures right`, then `on the hardware`; anything else says why it is Apple's decoder.
+
+### Pictures shown where they were decoded
+
+A 10-bit picture of 4K is 16 MB. Copying it to a surface and again for the display, 24 times a second, is more than the Pi's
+memory and processors have to spare. The decoder's columns of 128 bytes are a format the HVS reads itself, so there is no copy:
+
+- The plug-in tells the kernel which frame is which surface's picture (`kHEVCShow`). The surface then only refers to it
+  (`MiniFilmFrame`), and the display driver gives the frame's address to the HVS.
+- A program that locks such a surface gets its pixels: they are copied to it at that moment. A film on the screen never is.
+- A frame may be on the screen when the decoder wants its number for another picture. The number then gets other memory.
+- That memory is put aside at boot, below 1 GB: 224 MB on a Pi of 4 GB, 64 MB with 2 GB, none with less (`film_mb=N`).
+  Looking for so much in one piece while tvOS runs took up to half a second. If it is all in use, the surface gets its copy
+  and the frame goes back to the decoder.
+
+Two mistakes in this were found by tests. With `fb_film=0`, or when the display controller can't be used, films were black: the
+processor drew the surface without fetching its pixels first. And the memory put aside was zeroed at the start but not
+written back from the caches, so on a Pi zeroes could have landed on a picture later. QEMU has no caches and showed nothing;
+`tools/cachecheck` did.
+
+The `films:` lines say how many frames came `from the decoder's own memory`; the `hevc:` lines count the copies.
+`hevc_copy=1` copies every picture at once.
 
 ### Testing without a Pi
 
@@ -1657,10 +1717,11 @@ register is a wrong picture. The same model runs on the Mac (`tools/hevc/run.sh`
 | the same after a seek (`SEEK=7`, `SEEK=25`), and after a seek back in a film already played (`BACK=1` too) | none wrong |
 | the lists and registers compared with what Linux's driver makes of the same streams | 9,720 pictures, every word the same |
 | `scripts/test-video.sh`: tvOS in QEMU, five films (8 and 10 bits, H.264, 4K) | every frame right; the picture on the screen too |
+| the same with a 4K screen; with every picture copied (`hevc_copy=1`); with little memory (`film_mb=32`); when the firmware's display list changes (`RPX_HVS_REWRITE_S=66`); with films drawn by the processor (`fb_film=0`) | right; only a 4K film drawn by the processor on a 4K screen is coarse (it draws 1080p), and fails the script's limit |
 | the same with a tenth of the pictures failing (`hevc_break=1`) | only those pictures are missing |
 | the same without interrupts (`hevc_break=2`) | every frame right |
 | the same with hardware that is absent, off, wrong, dead, or dies in a film (`RPX_HEVC_MODEL=`, `hevc=0`, `RPX_HEVC_BROKEN=`) | the films play on the processor |
-| the cache checker (`tools/cachecheck`) | nothing from the decoder; without the driver's cache maintenance (`hevc_break=4`) it reports 29 faults |
+| the cache checker (`tools/cachecheck`) | nothing from the decoder, nor from its memory put aside; without the driver's cache maintenance (`hevc_break=4`) it reports 168 |
 | JellyTV with a Jellyfin server: HEVC out of an mkv, 60 seeks back and on, the screen looked at some 20 times a second | no wrong picture, 61 sessions on the decoder |
 
 The seeks found a fault in the model, not in the driver: after a seek back it showed plain green pictures, because

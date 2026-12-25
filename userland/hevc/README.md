@@ -14,7 +14,6 @@ in QEMU with a model of the hardware; it has not run on a real Pi yet.
 | `decoder.c` | the plug-in: VideoToolbox on one side, the kernel on the other |
 | `hevc.c`, `hevc.h` | from a film's packets to what the hardware is told: parameter sets, slice headers, references |
 | `registers.h` | the hardware's registers |
-| `columns.h` | from the hardware's columns of pixels to lines |
 | `selftest.h` | the built-in films, made by `make-selftest.sh` |
 
 The kernel's half is

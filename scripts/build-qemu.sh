@@ -18,6 +18,8 @@
 # and the interface over them, for scripts/test-video.sh; a list the hardware would not show is told: "hvs: BAD LIST".
 # patches/qemu-pi4-hevc.patch: the Pi 4's HEVC decoder, with ffmpeg's libraries behind it (tools/hevc/build.sh, made here
 # too): there when RPX_HEVC_MODEL names that library, as scripts/env.sh does if it exists.
+# patches/qemu-pi4-screen.patch: RPX_HVS_SCREEN=3840x2160, a TV of 4K on which the firmware's framebuffer is made larger, as by
+# the Pi's firmware; RPX_EDID=FILE, what the TV tells of itself; and the display controller's line memory, checked.
 # patches/qemu-dma-check.patch: for tools/cachecheck: a plugin hears of every device's reads and writes of RAM, and of a
 # page's memory type; and DC by address faults on an address that is not mapped, as the hardware's does.
 # The result, deps/qemu-src/build/qemu-system-aarch64, is what scripts/env.sh picks when it exists.
@@ -64,6 +66,9 @@ if [ ! -f "$D/qemu-$V/hw/arm/rpx_hvs_planes.h" ]; then
 fi
 if [ ! -f "$D/qemu-$V/hw/misc/bcm2711_hevc.c" ]; then
   patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-hevc.patch"
+fi
+if ! grep -q RPX_HVS_SCREEN "$D/qemu-$V/hw/arm/raspi4b.c"; then
+  patch -d "$D/qemu-$V" -p1 < "$RPX_ROOT/patches/qemu-pi4-screen.patch"
 fi
 "$RPX_ROOT/tools/hevc/build.sh"
 mkdir -p "$D/build"; cd "$D/build"

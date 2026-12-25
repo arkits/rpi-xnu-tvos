@@ -37,6 +37,8 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 - **HEVC on the Pi 4's decoder, on the Pi.** A kernel driver and a decoder plug-in for VideoToolbox play films in QEMU, with a
   model of the decoder (section 28 of the notebook). If the real one doesn't pass the plug-in's self-test, the processor decodes
   as before.
+- **4K output, on the Pi.** Works in QEMU: tvOS draws 1080p, the display controller makes it larger, and films get all of the
+  TV's pixels. It needs two lines in `config.txt` (section 25 of the notebook).
 - **Typing with a USB keyboard, on the Pi.** Works in QEMU, in our apps.
 - **A steady 60 frames a second.** What is left, by what it costs:
   - about five frames a second take 40-65 ms;
@@ -48,7 +50,6 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 - **Our apps on the real Pi.** Jellyfin, Files, YouTube Web and Debug have run in QEMU only.
 - **H.264 on the Pi 4's decoder.** The processor decodes it now, with Apple's own decoder. How well a Pi keeps up with that is
   to be measured first.
-- **4K output.** The V3D can't draw 4K at 60 frames a second, but the display controller can scale 1080p up for free.
 - **Ethernet with interrupts.** The driver looks at the hardware every millisecond.
 
 **Not planned, or not possible**
@@ -57,8 +58,9 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
   shader compiler. Apps that insist on Metal don't draw.
 - **The App Store and protected video.** They need FairPlay, which needs Apple's hardware.
 - **Wi-Fi and Bluetooth.** Nobody has started on either. Setup is skipped, because it waits for a Bluetooth remote.
-- **AES and SHA in hardware.** The Pi 4's processor lacks the instructions that Apple's code uses, so the kernel emulates them. It works,
-  and it makes encryption slow. Faster routines in software could take their place.
+- **AES and SHA in hardware.** The Pi 4's processor lacks the instructions that Apple's code uses, so the kernel does their work
+  in software. The loops that HTTPS, checksums and unpacking need are done whole, some 3 to 11 times faster than instruction by
+  instruction.
 
 ## 3. How we test
 

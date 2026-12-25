@@ -62,9 +62,15 @@ shadow_store(uint64_t a, const void *from, size_t n)
 }
 
 /* part 2: real memory */
+/* data of which a part is not there (part 2) */
+static uint64_t gone_from, gone_to;
+
 static int
 plain_load(uint64_t a, void *to, size_t n)
 {
+	if (a + n > gone_from && a < gone_to) {
+		return 1;
+	}
 	memcpy(to, (void *)a, n);
 	return 0;
 }
@@ -72,6 +78,9 @@ plain_load(uint64_t a, void *to, size_t n)
 static int
 plain_store(uint64_t a, const void *from, size_t n)
 {
+	if (a + n > gone_from && a < gone_to) {
+		return 1;
+	}
 	memcpy((void *)a, from, n);
 	return 0;
 }
@@ -308,23 +317,38 @@ map_text(const char *path, uint64_t vmaddr, size_t size, void **jit_out)
 	return jit;
 }
 
-/* run fn(a0..a3) in the interpreter from its first instruction; it must stop at a RET */
-static uint64_t
-interpret(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, unsigned *count, int *ok)
+/* run fn(a[0..5]) in the interpreter from its first instruction; it must stop at a RET. PLAIN: every instruction by
+ * itself, without bcm2711_crypto_fast.h */
+struct end {
+	ce_cpu_t c;
+	ce_vec_t v[32];
+	unsigned count;
+	int ok;
+};
+
+static void
+finish(struct end *e)
+{
+	unsigned n;
+	do {                                    /* (it comes back after 64 KB of data) */
+		n = ce_run(&e->c, 50 * 1000 * 1000, plain_load, plain_store);
+		e->count += n;
+	} while (n != 0 && *(uint32_t *)e->c.pc != 0xd65f03c0);
+	e->ok = *(uint32_t *)e->c.pc == 0xd65f03c0;
+}
+
+static void
+interpret(uint64_t fn, const uint64_t a[6], int plain, struct end *e)
 {
 	static uint8_t stack[64 * 1024];
-	ce_vec_t v[32];
-	memset(v, 0, sizeof v);
-	ce_cpu_t c = { .pc = fn, .v = v };
-	c.x[0] = a0; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3;
-	c.x[31] = (uint64_t)(stack + sizeof stack);
-	*count = ce_run(&c, 50 * 1000 * 1000, plain_load, plain_store);
-	uint32_t at = *(uint32_t *)c.pc;
-	*ok = at == 0xd65f03c0;
-	if (!*ok) {
-		printf("  stopped at +%#llx on %08x, not RET\n", (unsigned long long)(c.pc - fn), at);
+	memset(e, 0, sizeof *e);
+	e->c = (ce_cpu_t){ .pc = fn, .v = e->v, .plain = plain };
+	memcpy(e->c.x, a, 6 * sizeof a[0]);
+	e->c.x[31] = (uint64_t)(stack + sizeof stack);
+	finish(e);
+	if (!e->ok && gone_to == 0) {
+		printf("  stopped at +%#llx on %08x, not RET\n", (unsigned long long)(e->c.pc - fn), *(uint32_t *)e->c.pc);
 	}
-	return c.x[0];
 }
 
 static int
@@ -349,61 +373,143 @@ part2(const char *dir, int rounds)
 	snprintf(path, sizeof path, "%s/libz.1.dylib", dir);
 	uint8_t *z = map_text(path, z_text, 0x10000, &jz);
 #define AT(base, text, addr) ((uint64_t)(base) + ((addr) - (text)))
+	enum { ECB, SHA, CRC, GCM };
 	struct {
 		const char *name;
 		uint64_t fn;
 		int kind;
 	} fns[] = {
-		{ "AccelerateCrypto_ecb_AES_encrypt", AT(cc, cc_text, 0x223df7fd0), 0 },
-		{ "AccelerateCrypto_ecb_AES_decrypt", AT(cc, cc_text, 0x223e2a8f0), 0 },
-		{ "AccelerateCrypto_SHA1_compress", AT(cc, cc_text, 0x223dfc840), 1 },
-		{ "AccelerateCrypto_SHA256_compress", AT(cc, cc_text, 0x223dfdd10), 2 },
-		{ "libz crc32 (PMULL fold)", AT(z, z_text, 0x223a066f0), 3 },
+		{ "AccelerateCrypto_ecb_AES_encrypt", AT(cc, cc_text, 0x223df7fd0), ECB },
+		{ "AccelerateCrypto_ecb_AES_decrypt", AT(cc, cc_text, 0x223e2a8f0), ECB },
+		{ "AccelerateCrypto_SHA1_compress", AT(cc, cc_text, 0x223dfc840), SHA },
+		{ "AccelerateCrypto_SHA256_compress", AT(cc, cc_text, 0x223dfdd10), SHA },
+		{ "gcmEncrypt", AT(cc, cc_text, 0x223df8300), GCM },
+		{ "gcmDecrypt", AT(cc, cc_text, 0x223df9250), GCM },
+		{ "libz crc32 (PMULL fold)", AT(z, z_text, 0x223a066f0), CRC },
 	};
+	enum { MOST = 200 * 1024, STATE = 0x200 };
+	static uint8_t data[MOST + 64], buf[3][MOST + 64], state[3][STATE + 16];
+	static uint8_t key[256] __attribute__((aligned(16))), htable[512] __attribute__((aligned(16)));
 	for (unsigned f = 0; f < sizeof(fns) / sizeof(fns[0]); f++) {
-		unsigned long long instrs = 0;
+		unsigned long long count = 0, bytes = 0;
 		int bad = 0;
 		for (int r = 0; r < rounds && !bad; r++) {
-			static uint8_t in[4096], key[256], out_cpu[4096], out_int[4096], st_cpu[64], st_int[64];
-			arc4random_buf(in, sizeof in);
+			/* mostly a few blocks, sometimes many: more than one go of the interpreter does */
+			const unsigned most = r % 50 == 49 ? MOST / 64 : r % 4 == 3 ? 200 : 9, off = arc4random_uniform(33);
+			unsigned len = 64 * arc4random_uniform(most), in_place = arc4random_uniform(2);
+			struct end e[3];
+			uint64_t ret_cpu = 0;
+			memset(buf, 0, sizeof buf);
+			arc4random_buf(data, len + 64 + off);
+			arc4random_buf(state[0], sizeof state[0]);
 			arc4random_buf(key, sizeof key);
-			unsigned count;
-			int ok;
-			uint64_t ret_cpu, ret_int;
-			if (fns[f].kind == 0) {             /* (key, blocks, in, out); [key + 0xf0] = offset of the last round key */
-				uint32_t rounds_ = (uint32_t[]){ 10, 12, 14 }[arc4random_uniform(3)];
-				*(uint32_t *)(key + 0xf0) = 16 * rounds_;
-				unsigned blocks = 1 + arc4random_uniform(13);
-				memset(out_cpu, 0, sizeof out_cpu);
-				memset(out_int, 0, sizeof out_int);
-				ret_cpu = ((uint64_t (*)(void *, uint64_t, void *, void *))fns[f].fn)(key, blocks, in, out_cpu);
-				ret_int = interpret(fns[f].fn, (uint64_t)key, blocks, (uint64_t)in, (uint64_t)out_int, &count, &ok);
-				bad = !ok || compare(fns[f].name, out_cpu, out_int, 16 * blocks) || ret_cpu != ret_int;
-			} else if (fns[f].kind == 1 || fns[f].kind == 2) { /* (state, blocks, data) */
-				unsigned blocks = arc4random_uniform(9);
-				arc4random_buf(st_cpu, sizeof st_cpu);
-				memcpy(st_int, st_cpu, sizeof st_cpu);
-				ret_cpu = ((uint64_t (*)(void *, uint64_t, void *))fns[f].fn)(st_cpu, blocks, in);
-				ret_int = interpret(fns[f].fn, (uint64_t)st_int, blocks, (uint64_t)in, 0, &count, &ok);
-				bad = !ok || compare(fns[f].name, st_cpu, st_int, sizeof st_cpu);
-				(void)ret_cpu; (void)ret_int;
-			} else {                             /* (crc, buf, len), len a multiple of 16 */
-				uint32_t crc = arc4random();
-				unsigned len = 16 * (1 + arc4random_uniform(64));
-				ret_cpu = ((uint64_t (*)(uint64_t, void *, uint64_t))fns[f].fn)(crc, in, len);
-				ret_int = interpret(fns[f].fn, crc, (uint64_t)in, len, 0, &count, &ok);
-				bad = !ok || (uint32_t)ret_cpu != (uint32_t)ret_int;
-				if (ok && bad) {
-					printf("%s: CPU %08x interpreter %08x\n", fns[f].name, (uint32_t)ret_cpu, (uint32_t)ret_int);
+			*(uint32_t *)(key + 0xf0) = 16 * (uint32_t[]){ 10, 12, 14 }[arc4random_uniform(3)];
+			if (fns[f].kind != SHA) {
+				len += 16 * (1 + arc4random_uniform(4));
+			}
+			if (fns[f].kind == GCM) {       /* (now and then a counter that is about to wrap) */
+				len += arc4random_uniform(16) / 15 * 8;
+				len &= ~15u;
+				if (r % 5 == 0) {
+					memset(state[0] + 0x2c, 0xff, 3);
+				}
+				uint8_t h[16];
+				arc4random_buf(h, sizeof h);
+				((void (*)(void *, void *))AT(cc, cc_text, 0x223df9f80))(htable, h);
+			}
+			memcpy(state[1], state[0], sizeof state[0]);
+			memcpy(state[2], state[0], sizeof state[0]);
+			for (int w = 0; w < 3; w++) {           /* the CPU; the interpreter; the same without the fast loops */
+				uint8_t *out = buf[w] + off;
+				if (in_place) {
+					memcpy(out, data + off, len);
+				} else {
+					memset(out, 0, len + 16);
+				}
+				uint8_t *in = in_place ? out : data + off;
+				uint64_t a[6] = { 0 };
+				switch (fns[f].kind) {
+				case ECB: a[0] = (uint64_t)key; a[1] = len / 16; a[2] = (uint64_t)in; a[3] = (uint64_t)out; break;
+				case SHA: a[0] = (uint64_t)state[w]; a[1] = len / 64; a[2] = (uint64_t)data + off; break;
+				case CRC: a[0] = *(uint32_t *)state[w]; a[1] = (uint64_t)data + off; a[2] = len; break;
+				case GCM:
+					a[0] = (uint64_t)in; a[1] = (uint64_t)out; a[2] = (uint64_t)state[w]; a[3] = len;
+					a[4] = (uint64_t)htable; a[5] = (uint64_t)key;
+					break;
+				}
+				if (w == 0) {
+					ret_cpu = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))fns[f].fn)(
+					    a[0], a[1], a[2], a[3], a[4], a[5]);
+				} else {
+					interpret(fns[f].fn, a, w == 2, &e[w]);
 				}
 			}
+			bad = !e[1].ok || !e[2].ok;
+			for (int w = 1; w < 3 && !bad; w++) {
+				const char *what = fns[f].name;
+				bad = (fns[f].kind != CRC && compare(what, buf[0], buf[w], sizeof buf[0])) ||
+				    compare(what, state[0], state[w], sizeof state[0]) ||
+				    (fns[f].kind == CRC && (uint32_t)ret_cpu != (uint32_t)e[w].c.x[0]);
+			}
+			/* and every register as without the fast loops, but for those that say where the data is */
+			for (int k = 0; k < 32 && !bad && fns[f].kind != CRC; k++) {
+				const uint64_t x = e[1].c.x[k], y = e[2].c.x[k];
+				bad = x != y && x - (uint64_t)buf[1] != y - (uint64_t)buf[2] && x - (uint64_t)state[1] != y - (uint64_t)state[2];
+				if (bad || memcmp(&e[1].v[k], &e[2].v[k], 16) != 0) {
+					printf("%s: register %d is not what it is without the fast loops\n", fns[f].name, k);
+					bad = 1;
+				}
+			}
+			if (!bad && (e[1].c.nzcv != e[2].c.nzcv)) {
+				printf("%s: flags\n", fns[f].name);
+				bad = 1;
+			}
 			if (bad) {
+				printf("%s: wrong with %u bytes\n", fns[f].name, len);
 				fails++;
 			}
-			instrs += count;
+			count += e[2].count;
+			bytes += len;
+			if (bad || fns[f].kind == CRC || len < 256) {
+				continue;
+			}
+			/* a page that is not there, somewhere in the data: the thread must be left at the same instruction with the fast
+			 * loops as without, and end with the same registers and memory when the page has come */
+			uint64_t pc[3];
+			unsigned stopped = 0;
+			const unsigned gone = arc4random_uniform(len), of_out = arc4random_uniform(2) && fns[f].kind != SHA;
+			for (int w = 1; w < 3; w++) {
+				uint8_t *out = buf[w] + off, *in = in_place ? out : data + off;
+				memcpy(state[w], state[0], sizeof state[0]);
+				in_place ? memcpy(out, data + off, len) : memset(out, 0, len);
+				uint64_t a[6] = { (uint64_t)in, (uint64_t)out, (uint64_t)state[w], len, (uint64_t)htable, (uint64_t)key };
+				if (fns[f].kind == SHA) {
+					a[0] = (uint64_t)state[w]; a[1] = len / 64; a[2] = (uint64_t)(in = data + off);
+				} else if (fns[f].kind == ECB) {
+					a[0] = (uint64_t)key; a[1] = len / 16; a[2] = (uint64_t)in; a[3] = (uint64_t)out;
+				}
+				gone_from = (uint64_t)(of_out ? out : in) + gone;
+				gone_to = (uint64_t)(of_out ? out : in) + len;
+				interpret(fns[f].fn, a, w == 2, &e[w]);
+				gone_from = gone_to = 0;
+				stopped += !e[w].ok;
+				pc[w] = e[w].c.pc;
+				finish(&e[w]);          /* (the page has come; the thread goes on) */
+			}
+			for (int k = 0; k < 32 && !bad; k++) {
+				const uint64_t x = e[1].c.x[k], y = e[2].c.x[k];
+				bad = (x != y && x - (uint64_t)buf[1] != y - (uint64_t)buf[2] && x - (uint64_t)state[1] != y - (uint64_t)state[2]) ||
+				    memcmp(&e[1].v[k], &e[2].v[k], 16) != 0;
+			}
+			if (bad || pc[1] != pc[2] || stopped != 2 || !e[1].ok || !e[2].ok || memcmp(buf[1], buf[2], sizeof buf[1]) != 0 ||
+			    memcmp(state[1], state[2], sizeof state[1]) != 0) {
+				printf("%s: a fault at byte %u of %u: not left as without the fast loops\n", fns[f].name, gone, len);
+				bad = 1;
+				fails++;
+			}
 		}
-		printf("%-36s %s, %d calls, %llu instructions interpreted to the RET\n", fns[f].name, bad ? "FAIL" : "same",
-		    rounds, instrs);
+		printf("%-33s %s, %d calls, %llu KB, %llu instructions to the RET\n", fns[f].name, bad ? "FAIL" : "same", rounds,
+		    bytes >> 10, count);
 	}
 }
 
@@ -428,29 +534,36 @@ part4(const char *dir)
 	uint8_t *cc = map_text(path, 0x223df7000, 0xac000, &jcc);
 	snprintf(path, sizeof path, "%s/libz.1.dylib", dir);
 	uint8_t *z = map_text(path, 0x223a01000, 0x10000, &jz);
-	static uint8_t in[65536], out[65536], key[256], st[64];
+	static uint8_t in[65536], out[65536], key[256], st[512], htable[512];
 	arc4random_buf(in, sizeof in);
 	arc4random_buf(key, sizeof key);
 	*(uint32_t *)(key + 0xf0) = 160;
-	struct { const char *name; uint64_t fn; uint64_t a0, a1, a2, a3; size_t bytes; } b[] = {
-		{ "AES-128 ECB, 1 block at a time", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), (uint64_t)key, 1, (uint64_t)in, (uint64_t)out, 16 },
-		{ "AES-128 ECB, 64 blocks", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), (uint64_t)key, 64, (uint64_t)in, (uint64_t)out, 1024 },
-		{ "SHA256, 64 blocks", (uint64_t)cc + (0x223dfdd10 - 0x223df7000), (uint64_t)st, 64, (uint64_t)in, 0, 4096 },
-		{ "SHA1, 64 blocks", (uint64_t)cc + (0x223dfc840 - 0x223df7000), (uint64_t)st, 64, (uint64_t)in, 0, 4096 },
-		{ "CRC32 fold, 4 KiB", (uint64_t)z + (0x223a066f0 - 0x223a01000), 0x12345678, (uint64_t)in, 4096, 0, 4096 },
+	arc4random_buf(st, sizeof st);
+	((void (*)(void *, void *))((uint64_t)cc + (0x223df9f80 - 0x223df7000)))(htable, st);
+	struct { const char *name; uint64_t fn; uint64_t a[6]; size_t bytes; } b[] = {
+		{ "AES-128 ECB, 1 block at a time", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), { (uint64_t)key, 1, (uint64_t)in, (uint64_t)out }, 16 },
+		{ "AES-128 ECB, 64 blocks", (uint64_t)cc + (0x223df7fd0 - 0x223df7000), { (uint64_t)key, 64, (uint64_t)in, (uint64_t)out }, 1024 },
+		{ "SHA256, 64 blocks", (uint64_t)cc + (0x223dfdd10 - 0x223df7000), { (uint64_t)st, 64, (uint64_t)in, 0 }, 4096 },
+		{ "SHA1, 64 blocks", (uint64_t)cc + (0x223dfc840 - 0x223df7000), { (uint64_t)st, 64, (uint64_t)in, 0 }, 4096 },
+		{ "CRC32 fold, 4 KiB", (uint64_t)z + (0x223a066f0 - 0x223a01000), { 0x12345678, (uint64_t)in, 4096, 0 }, 4096 },
+		{ "AES-128 GCM decrypt, 16 KiB", (uint64_t)cc + (0x223df9250 - 0x223df7000), { (uint64_t)in, (uint64_t)out, (uint64_t)st, 16384, (uint64_t)htable, (uint64_t)key }, 16384 },
+		{ "AES-128 GCM encrypt, 1 KiB", (uint64_t)cc + (0x223df8300 - 0x223df7000), { (uint64_t)in, (uint64_t)out, (uint64_t)st, 1024, (uint64_t)htable, (uint64_t)key }, 1024 },
 	};
 	for (unsigned k = 0; k < sizeof(b) / sizeof(b[0]); k++) {
-		unsigned count = 0, reps = 0;
-		int ok;
-		double t0 = now_ns(), t1;
-		do {
-			interpret(b[k].fn, b[k].a0, b[k].a1, b[k].a2, b[k].a3, &count, &ok);
-			reps++;
-			t1 = now_ns();
-		} while (t1 - t0 < 3e8);
-		double per = (t1 - t0) / reps;
-		printf("part 4: %-32s %6u instructions, %8.0f ns a call: %5.1f ns an instruction, %6.1f MB/s\n", b[k].name,
-		    count, per, per / count, b[k].bytes * 1e3 / per);
+		double per[2];
+		struct end e;
+		for (int plain = 0; plain < 2; plain++) {
+			unsigned reps = 0;
+			double t0 = now_ns(), t1;
+			do {
+				interpret(b[k].fn, b[k].a, plain, &e);
+				reps++;
+				t1 = now_ns();
+			} while (t1 - t0 < 2e8);
+			per[plain] = (t1 - t0) / reps;
+		}
+		printf("part 4: %-32s %6u instructions, %6.1f MB/s; one by one %5.1f MB/s\n", b[k].name, e.count,
+		    b[k].bytes * 1e3 / per[0], b[k].bytes * 1e3 / per[1]);
 	}
 }
 

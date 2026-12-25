@@ -6,15 +6,17 @@
  * session starts (a film the hardware does not decode, no kernel driver, no memory, a self-test that went wrong),
  * VideoToolbox asks Apple's, and the film plays as before.
  *
- * hevc.c makes the hardware's list of each packet; the kernel (MiniHEVC.cpp) has the hardware decode it, and its result is
- * copied to a pixel buffer, by another thread so that the hardware can begin the next one. Packets come in decoding order
+ * hevc.c makes the hardware's list of each packet; the kernel (MiniHEVC.cpp) has the hardware decode it, and makes the result
+ * a pixel buffer's contents. That is no copy, unless somebody wants to read the pixels: the display controller shows them
+ * from where the decoder left them. It is done on another thread, so that the hardware can begin the next one. Packets come in decoding order
  * and pictures leave in the same: VideoToolbox puts them in the order they are shown.
  */
 #include "hevc.h"
-#include "columns.h"
 #include "selftest.h"
 #include "../../src/xnu-on-pi/xnu/iokit/Kernel/BCM2711HEVC.h"
+#include "../../src/xnu-on-pi/xnu/iokit/Kernel/BCM2711Columns.h"
 #include <CoreMedia/CoreMedia.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <arm_acle.h>
 #include <dispatch/dispatch.h>
@@ -167,9 +169,9 @@ hardware_map(struct hardware * k, uint32_t what, uint64_t least, kern_return_t *
 	return *e == KERN_SUCCESS ? (void *) at : NULL;
 }
 
-/* A connection with memory for this sequence's pictures */
+/* A connection with memory for this sequence's pictures. READ: which are also mapped here */
 static bool
-hardware_open(struct hardware * k, const struct hevc_sps * q)
+hardware_open(struct hardware * k, const struct hevc_sps * q, bool read)
 {
 	static dispatch_once_t once;
 	struct tvpi_hevc_about about = { 0 };
@@ -199,7 +201,7 @@ hardware_open(struct hardware * k, const struct hevc_sps * q)
 	}
 	n = sizeof(about);
 	e = io.call(k->connection, kHEVCAbout, &about, sizeof(about), &about, &n);
-	if (e == KERN_SUCCESS && about.version != 1) {
+	if (e == KERN_SUCCESS && about.version != 2) {
 		e = KERN_INVALID_ARGUMENT;
 	}
 	if (e == KERN_SUCCESS) {
@@ -210,7 +212,7 @@ hardware_open(struct hardware * k, const struct hevc_sps * q)
 		n = sizeof(k->size);
 		e = io.call(k->connection, kHEVCConfigure, &k->size, sizeof(k->size), &k->size, &n);
 	}
-	for (uint32_t i = 0; e == KERN_SUCCESS && i < k->size.frames; i++) {
+	for (uint32_t i = 0; read && e == KERN_SUCCESS && i < k->size.frames; i++) {
 		k->frame[i] = hardware_map(k, i, k->size.frame, &e);
 	}
 	k->stream = hardware_map(k, kHEVCStream, k->size.stream, &e);
@@ -242,7 +244,21 @@ hardware_decode(struct hardware * k, const struct hevc_job * job, uint32_t bytes
 	return io.call(k->connection, kHEVCDecode, &d, sizeof(d), &d, &n);
 }
 
-/* What is shown of frame N, into NV12's or P010's two planes */
+/* What is shown of frame N is what pixel buffer B has from now on */
+static kern_return_t
+hardware_show(const struct hardware * k, unsigned n, const struct hevc_sps * q, CVPixelBufferRef b)
+{
+	const IOSurfaceRef surface = CVPixelBufferGetIOSurface(b);
+	struct tvpi_hevc_show s = {
+		.frame = n, .surface = surface ? IOSurfaceGetID(surface) : 0, .left = q->left, .top = q->top,
+		.width = q->width - q->left - q->right, .height = q->height - q->top - q->bottom,
+	};
+	size_t size = sizeof(s);
+
+	return io.call(k->connection, kHEVCShow, &s, sizeof(s), &s, &size);
+}
+
+/* The same into NV12's or P010's two planes in memory of ours: for the self-test */
 static void
 hardware_copy(const struct hardware * k, unsigned n, const struct hevc_sps * q, uint8_t * y, size_t y_stride, uint8_t * uv, size_t uv_stride)
 {
@@ -303,7 +319,7 @@ selftest(unsigned bits)
 		begin = at;
 		if (hevc_picture(h, aligned, packet, 4, &job) != HEVC_OK || job.poc >= SELFTEST_PICTURES) {
 			why = h->why;
-		} else if (k.connection == 0 && !hardware_open(&k, h->active)) {
+		} else if (k.connection == 0 && !hardware_open(&k, h->active, true)) {
 			why = "no decoder";
 		} else {
 			memcpy(k.stream, aligned, packet);
@@ -414,7 +430,7 @@ prepare(struct decoder * d, const struct hevc_sps * q)
 	    d->k.size.frames <= q->pictures) {
 		settle(d);
 		hardware_close(&d->k);
-		if (!hardware_open(&d->k, q)) {
+		if (!hardware_open(&d->k, q, false)) {
 			return kVTCouldNotFindVideoDecoderErr;
 		}
 	}
@@ -521,12 +537,16 @@ copy_out(void * p)
 
 		e = CVPixelBufferPoolCreatePixelBuffer(NULL, VTDecoderSessionGetPixelBufferPool(d->session), &b);
 		if (e == noErr) {
-			e = CVPixelBufferLockBaseAddress(b, 0);
-		}
-		if (e == noErr) {
-			hardware_copy(&d->k, c.number, &d->shown, CVPixelBufferGetBaseAddressOfPlane(b, 0), CVPixelBufferGetBytesPerRowOfPlane(b, 0),
-			    CVPixelBufferGetBaseAddressOfPlane(b, 1), CVPixelBufferGetBytesPerRowOfPlane(b, 1));
-			CVPixelBufferUnlockBaseAddress(b, 0);
+			const kern_return_t k = hardware_show(&d->k, c.number, &d->shown, b);
+
+			if (k != KERN_SUCCESS) {
+				static _Atomic unsigned told;
+
+				if (atomic_fetch_add(&told, 1) < 4) {
+					say("a picture does not get to its pixel buffer: %#x", k);
+				}
+				e = kVTVideoDecoderMalfunctionErr;
+			}
 		}
 		atomic_fetch_add(&d->copy_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from);
 	}
@@ -655,7 +675,7 @@ invalidate(CMBaseObjectRef o)
 	}
 	settle(d);
 	if (d->pictures != 0) {
-		say("%llu pictures in %llu ms, %llu packets without one; %llu us to copy each", d->pictures,
+		say("%llu pictures in %llu ms, %llu packets without one; %llu us to give each away", d->pictures,
 		    (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - d->since) / 1000000, d->dropped, atomic_load(&d->copy_ns) / 1000 / d->pictures);
 		d->pictures = 0;
 	}

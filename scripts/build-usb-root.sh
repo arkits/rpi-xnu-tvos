@@ -43,6 +43,12 @@ diskutil unmount "${disk}s1"
 diskutil mount readOnly -mountPoint "$work/fat" "${disk}s1"
 cmp "$work/obj/loader.img" "$work/fat/loader-usb.img"
 for line in kernel=loader-usb.img arm_boost=1 max_framebuffer_height=3240 hdmi_drive=2; do grep -qx "$line" "$work/fat/config.txt"; done
+# for a TV of 4K, to put in config.txt's place (docs/TVOS-BRINGUP.md, "4K output")
+sed 's/^hdmi_mode=16$/hdmi_enable_4kp60=1\
+hdmi_mode=97/' "$work/fat/config.txt" > "$out/config-4k.txt"
+grep -qx hdmi_mode=97 "$out/config-4k.txt"
+# what a stick made earlier needs of this partition
+cp "$work/fat/loader-usb.img" "$work/fat/config.txt" "$out/"
 diskutil unmount "${disk}s1"
 hdiutil detach "$disk"
 disk=
