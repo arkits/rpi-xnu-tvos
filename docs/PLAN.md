@@ -17,7 +17,7 @@ box: a steady 60 frames a second, sound, text from a keyboard, and video.
 | 4. tvOS's interface | done | PineBoard, the Home screen, Settings, input, all 11 apps of the IPSW listed, five apps of ours |
 | 5. A real Pi 4 | done | boots from a USB 3 stick; USB keyboards and remotes, Ethernet |
 | 6. The GPU | works, being made faster | a kernel driver for the V3D, Mesa, and tvOS's window server on OpenGL ES |
-| 7. A usable TV box | in progress | sound and typing work in QEMU; video: section 2 |
+| 7. A usable TV box | in progress | sound, and films in HEVC on the Pi's decoder, work on the Pi; typing in QEMU |
 
 Measured on a 4 GB Pi 4B on 23 and 24 December:
 
@@ -32,11 +32,6 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 
 **Now**
 
-- **Sound over HDMI, on the Pi.** The driver, the plug-in for tvOS's audio server and the 24 MHz clock it needs work in QEMU
-  (section 27 of the notebook). What a real TV makes of it is the next test.
-- **HEVC on the Pi 4's decoder, on the Pi.** A kernel driver and a decoder plug-in for VideoToolbox play films in QEMU, with a
-  model of the decoder (section 28 of the notebook). If the real one doesn't pass the plug-in's self-test, the processor decodes
-  as before.
 - **4K output, on the Pi.** Works in QEMU: tvOS draws 1080p, the display controller makes it larger, and films get all of the
   TV's pixels. It needs two lines in `config.txt` (section 25 of the notebook).
 - **Typing with a USB keyboard, on the Pi.** Works in QEMU, in our apps.
@@ -47,7 +42,7 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 
 **After that**
 
-- **Our apps on the real Pi.** Jellyfin, Files, YouTube Web and Debug have run in QEMU only.
+- **Our apps on the real Pi.** Debug plays its films there, and YouTube Web can be browsed; Jellyfin and Files have run in QEMU only.
 - **H.264 on the Pi 4's decoder.** The processor decodes it now, with Apple's own decoder. How well a Pi keeps up with that is
   to be measured first.
 - **Ethernet with interrupts.** The driver looks at the hardware every millisecond.

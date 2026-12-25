@@ -23,8 +23,8 @@ As of 24 December 2026, on a 4 GB Pi 4B and in QEMU's `raspi4b` machine:
 | Ethernet | ✅ gigabit, DHCP | ✅ | [GENET driver](docs/TVOS-BRINGUP.md#26-ethernet-genet-on-the-pi-4) |
 | Apple's apps | 🟡 Settings opens | 🟡 Settings, Photos, Fitness and Computers open | [the store apps](docs/TVOS-BRINGUP.md#23-the-home-screen-apps) wait for FairPlay |
 | Our apps | not tested yet, except Hello | ✅ | [below](#our-apps) |
-| Video | not tested yet | 🟡 H.264 and HEVC up to 4K; HEVC on a model of the [Pi 4's own decoder](docs/TVOS-BRINGUP.md#28-hevc-on-the-pi-4s-decoder), H.264 on the processor | [shown by the display controller](docs/TVOS-BRINGUP.md#films-shown-by-the-hvs); [4K output](docs/TVOS-BRINGUP.md#4k-output) works in QEMU |
-| Sound | not tested yet | ✅ | [over HDMI](docs/TVOS-BRINGUP.md#27-sound-over-hdmi), 48 kHz stereo |
+| Video | 🟡 HEVC up to 4K on its own decoder; H.264 not measured yet | 🟡 H.264 and HEVC up to 4K; HEVC on a model of the [Pi 4's own decoder](docs/TVOS-BRINGUP.md#28-hevc-on-the-pi-4s-decoder), H.264 on the processor | [shown by the display controller](docs/TVOS-BRINGUP.md#films-shown-by-the-hvs); [4K output](docs/TVOS-BRINGUP.md#4k-output) works in QEMU |
+| Sound | ✅ | ✅ | [over HDMI](docs/TVOS-BRINGUP.md#27-sound-over-hdmi), 48 kHz stereo |
 | Wi-Fi, Bluetooth, App Store | ❌ | ❌ | |
 
 ## Our apps

@@ -1102,7 +1102,8 @@ software: H.264, HEVC (8 and 10 bits, to 4K). There is one for AV1 too, which no
 
 With two lines in `config.txt` the Pi sends 3840x2160 at 60 Hz: `hdmi_enable_4kp60=1` and `hdmi_mode=97` in place of 16.
 `scripts/build-usb-root.sh` writes such a file, `build/usb-only/config-4k.txt`, beside the normal one. It works in QEMU
-(24 December 2026) and is untested on a Pi.
+(24 December 2026) and is untested on a Pi: the TV there says 4K at 60 Hz only in half the colours (4:2:0), probably with its "Input
+Signal Plus" setting off.
 
 - **tvOS still draws 1920x1080**, which is what this GPU can do 60 times a second. The firmware's plane makes that larger, and
   the kernel now also finds a plane that is scaled (`hvsFind`), so pages are flipped as before.
@@ -1322,6 +1323,19 @@ flushes included, and are written when the screen has been still for 5 s and not
 earlier consistent state (fsck clean after a cut with 4,838 writes queued). The log says `everything is on the stick`
 when it is safe to pull the power. `usbqueue=0`: no queue. With a stick as slow in QEMU (`usbslow_us=45000`), the Home
 screen came after 394 s instead of 556.
+
+**The queue kept everybody else from the stick** (25 December, seen on the Pi). A minute after the start the Home screen
+stood still for 34 s: `glLinkProgram`, which reads Mesa's shader cache, took all of it, while 50 MB went to the stick, up to
+0.95 s a write. The queue's thread gave up the stick's lock (`sd_lock`) after each write and took it again at once, and
+XNU's mutex is not fair, so a read never got it. The screen stood still, so the queue went on. The keyboard needs the
+same lock, so no key got through either.
+- Reads and the keyboard now say that they wait (`ux_wanted`), and the queue lets them go first. If it is 3/4 full it gives
+  them at most 100 ms between two writes.
+- A key counts like a new frame: nothing is written for the next 5 s.
+- A key that comes while the stick is busy with a write is handed to tvOS from inside that wait (`uk_deliver()`).
+- The log says `waited for their turn: a read N ms, a key N ms at most` when one waited more than 20 ms.
+- QEMU, 300 ms a write (`usbslow_us=300000`): as it was (`usbfair=0`) no Home screen in 13 minutes, the stick only written to;
+  now tvOS starts, and a read waits 368 ms at most, about one write. At 45 ms a write: 67 ms, and keys under 20.
 
 **The kernel emptied the shared L2 cache at every wait** (23 Dec). On the Pi a draw call took 207 microseconds and
 `glUseProgram` 12, far more than their instructions explain. For processors that are not Apple's, XNU's
