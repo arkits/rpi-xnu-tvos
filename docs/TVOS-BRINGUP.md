@@ -411,6 +411,7 @@ now a list).
 | Cause | Cost | Fix |
 | --- | --- | --- |
 | imagent (iMessage), parsecd (Siri suggestions), homed (HomeKit), analytics, iCloud, Siri: no account, network or use here | imagent 120-210%, parsecd 80-90%, homed 30-45% | `trim-jobs.py` LEAN list, on by default (`--full` keeps them) |
+| `tvosupdated` and `sucontrollerd`: software updates, whose `softwareupdated` is not there. After some 20 hours up they ask each other about 200 times a second without end | 1.4 processors, and a log written to the stick all the time | both in `trim-jobs.py`'s DENY list; Settings opens without them (`HVF=1 scripts/test-settings-network.sh`) |
 | SiriHeadlessService, once assistantd was gone: reconnects at once, for ever; launchd answers and logs each lookup | itself 73%, launchd 120%, logd 34% | SiriHeadlessService in LEAN too |
 | audiomxd's Bluetooth audio HAL plugin: no bluetoothd, so `com.apple.BTAudioHALPlugin.xpc` is looked up some 220 times a second (53,000 in 4 minutes) | audiomxd 46%, launchd 90% | `prepare-tvos-root.sh` moves `BTAudioHALPlugin.driver` out of `Plug-Ins/HAL` (`BT_AUDIO=1` puts it back) |
 
@@ -877,9 +878,25 @@ Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
 - **TubeTV** is `youtube.com/tv` in a `WKWebView`. The SDK for tvOS has no WebKit but the system does, so the app loads
   it with `dlopen` and declares what it uses. YouTube serves the television page only to a television's User-Agent
   (`TUBE_UA`; `TUBE_URL` for another page).
-- **Most videos don't play in it.** This WebKit (8624.1.16.13.2) has no Media Source: the classes aren't in it, and
-  the preference changes nothing. YouTube falls back to one 640x360 H.264 MP4, which few videos still have (1 of 5
-  tried). Apple's software H.264 decoder plays that one.
+- **Media Source, added by the app.** This WebKit (8624.1.16.13.2) has none: the classes aren't in it, and the preference
+  changes nothing. YouTube's player needs it, and without it said "This video format is not supported" for 4 videos of 5.
+  - `web/mse.js` gives the page `MediaSource`, `SourceBuffer` and `mediaCapabilities`, and answers for a `<video>` that has
+    a MediaSource (time, buffered, readyState, events).
+  - `mse.m` gets what the page appends as messages. `fmp4.h` takes the fragments apart, as soon as a sample's bytes are
+    there. The samples go to an `AVSampleBufferDisplayLayer` and an `AVSampleBufferAudioRenderer` on one
+    `AVSampleBufferRenderSynchronizer`, whose clock is the film's time.
+  - The layer is under the web view, which is see-through there, so the HVS shows the film (section 25, "Films").
+  - H.264 and AAC only, to 720p at 30 frames a second: the processor decodes. `TUBE_MAX_HEIGHT` and `TUBE_MAX_FPS` change
+    that. In QEMU on the Mac's cores decoding takes 8% of one; not measured on a Pi yet.
+  - Played samples are thrown away when 72 MB are kept; at 96 MB the page is told that it is full.
+- **The clock.** A Pi has none: until the network has set the time it is 1970 and every certificate is invalid. The app then
+  waits and tries again.
+- **Tests.** `userland/youtube/tests/run.sh` on the Mac (20 s): the parser against ffprobe, and `player.html` (28 checks: small
+  pieces, waiting, another size, seeks, removal, the end); `MSE=native tests/run.sh` uses WebKit's own, to
+  compare (it differs in 6: it plays more formats, and tells the size and "waiting" at other moments). `scripts/test-youtube.sh` does the same page in tvOS in QEMU (80 s), `LEAVE=1` leaves the app
+  while a film plays and comes back, `GL=software` draws with OpenGL ES; all PASS on 2026-12-25. With `URL=` YouTube's own
+  page was played as a guest for a minute (720p, 30 a second). One film of 2005 with 15 frames a second is refused by the page
+  with WebKit's own Media Source too.
 - **JavaScript** runs in WebKit's interpreter, without the JIT, so expect the page to be slow on a Pi (not measured).
 
 #### JellyTV and FilesTV

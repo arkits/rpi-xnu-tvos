@@ -12,6 +12,7 @@
 # Keys (QEMU's USB keyboard): from the Home screen Down x2 and Right x6 to Settings (the last on the last row, the
 # second or third; more Downs and Rights than apps stop there), Return; Down x9 to Network (General, Profiles and Accounts,
 # Video and Audio, Screen Saver, Notifications, AirPlay and Apple Home, Remotes and Devices, Accessibility, Apps), Return.
+# HVF=1: on the Mac's own cores, two minutes instead of twenty.
 # Results: build/qemu-settings-net/{serial.log,eth.pcap,home.png,settings.png,settings-network.png}
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
@@ -25,8 +26,10 @@ make -C "$XOP/loader" BUILD_DIR="$out/obj" PI4_SINGLE_CORE=0 TEST_ENTROPY=1 \
   BOOTARGS="-v usbroot=2 vnet=0 launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 ${NET_ARGS:-}" \
   SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all >"$out/make.log" 2>&1
 export RPX_GENET=1 RPX_XHCI=1 RPX_GIC_SECURITY=1 RPX_RASPI4B_REV=0xc03114
+accel=
+[ "${HVF:-0}" = 0 ] || accel="-accel hvf -global cortex-a72-arm-cpu.has_el3=off -global cortex-a72-arm-cpu.has_el2=off"
 M=$out/m.sock; L=$out/serial.log
-"$QEMU" -M raspi4b -kernel "$out/obj/loader.img" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" -m 4G \
+"$QEMU" -M raspi4b $accel -kernel "$out/obj/loader.img" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" -m 4G \
   -display none -chardev socket,id=ser0,path="$out/serial.sock",server=on,wait=off,logfile="$L" \
   -serial chardev:ser0 -monitor unix:"$M",server,nowait \
   -netdev user,id=n0 -net nic,netdev=n0 -object filter-dump,id=f0,netdev=n0,file="$out/eth.pcap" \

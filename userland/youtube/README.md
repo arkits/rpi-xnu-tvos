@@ -4,8 +4,8 @@
 
 ![YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)](../../docs/tvos-tubetv.png)
 
-**Most videos don't play.** Browsing works, but 4 of the 5 videos tried said "This video format is not supported". tvOS's
-WebKit is built without Media Source, so YouTube can only send a plain 640x360 H.264 MP4, and has one for few videos.
+Videos play in H.264, up to 720p at 30 frames a second. Tried in QEMU; on a real Pi only an earlier version ran, which could
+browse but played few videos. All of it was tried as a guest; signing in, which is the page's own, wasn't.
 
 ## Keys
 
@@ -20,6 +20,11 @@ WebKit is built without Media Source, so YouTube can only send a plain 640x360 H
 - tvOS has WebKit, but its SDK doesn't: the app loads the framework by its path and declares the few classes it uses.
 - YouTube gives the television page only to a television's User-Agent, so the app sends one.
 - A web view takes no remote on tvOS. Each press becomes the keyboard event that the page listens for.
+- tvOS's WebKit has no Media Source, which YouTube's player needs. The app adds it: `web/mse.js` is the page's side,
+  `mse.m` and `fmp4.h` take the film apart and play it with AVFoundation, in a layer under the page.
+- The Pi's processor decodes H.264, so the page is told that nothing larger than 720p or faster than 30 frames is played. The
+  boot-arg `exec_env=TubeTV:TUBE_MAX_HEIGHT=1080` (and `TUBE_MAX_FPS=60`) asks for more.
+- A Pi has no clock. Opened before the network has set the time, the app waits for it.
 - JavaScript runs without the JIT, so expect the page to be slow on a Pi (not measured).
 
 ## Build and install
@@ -31,5 +36,12 @@ scripts/install-apps.sh IMAGE     # all of our apps, into a disk image or a moun
 
 To try another page or User-Agent, set them in the boot-args: `exec_env=TubeTV:TUBE_URL=...` or `TUBE_UA=...`.
 
-`main.m` is the whole app. More in
+## Tests
+
+```sh
+userland/youtube/tests/run.sh     # on the Mac, 20 seconds: the parser and the player, in a window behind the others
+scripts/test-youtube.sh           # the same page in tvOS in QEMU; LEAVE=1: the app is left and opened again
+```
+
+More in
 [section 24 of the notebook](../../docs/TVOS-BRINGUP.md#24-an-app-of-our-own-hellotv), under "DebugTV and TubeTV".

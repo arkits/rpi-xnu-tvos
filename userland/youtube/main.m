@@ -6,12 +6,16 @@
  * remote on tvOS, so each press becomes the keyboard event the page listens for. Menu is the page's Back;
  * pressed three times quickly, or held for a second, it leaves the app.
  *
- * tvOS's WebKit is built without Media Source Extensions, so YouTube's player falls back to its plain MP4 file: H.264 of
- * 640x360 with AAC, which Apple's software decoder plays (the Pi's own video decoder has no driver here).
+ * tvOS's WebKit is built without Media Source Extensions, which YouTube's player needs: mse.m and web/mse.js add them. The
+ * picture is in a layer under the web view, which is see-through there. H.264 is decoded by the processor, so the page is
+ * told that nothing above 720p at 30 frames a second is played.
  *
- * Environment (boot-arg exec_env=TubeTV:NAME=VALUE): TUBE_URL (another page), TUBE_UA (another User-Agent).
+ * Environment (boot-arg exec_env=TubeTV:NAME=VALUE): TUBE_URL (another page), TUBE_UA (another User-Agent),
+ * TUBE_MAX_HEIGHT, TUBE_MAX_FPS (the largest film asked for).
  */
 #import "../common/press.h"
+#import "mse.h"
+#import "page.h"
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 
@@ -45,26 +49,9 @@ env(const char *name, NSString *otherwise)
 	return v && *v ? @(v) : otherwise;
 }
 
-static NSString *const page_script =
-    @"(() => {"
-    "const say = (...a) => { try { webkit.messageHandlers.tube.postMessage(a.map(String).join(' ')); } catch (e) {} };"
-    "say('page', location.href);"
-    "addEventListener('error', e => say('error:', e.message, e.filename + ':' + e.lineno));"
-    "addEventListener('unhandledrejection', e => say('rejection:', e.reason));"
-    "const was = console.error; console.error = (...a) => { say('console:', ...a); was.apply(console, a); };"
-    /* the state of a video as it changes, for the log */
-    "for (const n of ['playing', 'waiting', 'stalled', 'error', 'loadedmetadata']) document.addEventListener(n, e => {"
-    "  const v = e.target; if (!(v instanceof HTMLVideoElement)) return; const q = v.getVideoPlaybackQuality();"
-    "  say('video', n, v.videoWidth + 'x' + v.videoHeight, 'at', v.currentTime.toFixed(1), 'frames', q.totalVideoFrames,"
-    "    'dropped', q.droppedVideoFrames, v.error ? 'error ' + v.error.code + ' ' + v.error.message : ''); }, true);"
-    /* a press of the remote */
-    "window.__tubeKey = (type, code, key) => { const e = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });"
-    "  for (const p of ['keyCode', 'which']) Object.defineProperty(e, p, { get: () => code });"
-    "  (document.activeElement || document.body || document).dispatchEvent(e); };"
-    "})();";
-
 @interface TubeViewController : UIViewController
 @property (nonatomic) WKWebView *web;
+@property (nonatomic) TubeMedia *media;
 @property (nonatomic) UILabel *status;
 @property (nonatomic) NSTimer *repeat;
 @property (nonatomic) NSUInteger crashes, menus;
@@ -110,15 +97,23 @@ static NSString *const page_script =
 	[config.userContentController addUserScript:[[NSClassFromString(@"WKUserScript") alloc] initWithSource:page_script
 	    injectionTime:0 forMainFrameOnly:YES]];
 	[config.userContentController addScriptMessageHandler:self name:@"tube"];
+	NSString *script = [NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"mse" ofType:@"js" inDirectory:@"web"]
+	    encoding:NSUTF8StringEncoding error:nil];
+	if (script) {
+		self.media = [[TubeMedia alloc] initWithParent:self.view.layer script:script];
+		[self.media install:config];
+	}
 
 	self.web = [[NSClassFromString(@"WKWebView") alloc] initWithFrame:self.view.bounds configuration:config];
 	self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-	self.web.customUserAgent = env("TUBE_UA", @"Mozilla/5.0 (PS4; Leanback Shell) Cobalt/26.lts.0-qa; compatible; TubeTV/1.0");
+	self.web.customUserAgent = env("TUBE_UA", page_agent);
 	self.web.navigationDelegate = self;
 	self.web.UIDelegate = self;
 	self.web.userInteractionEnabled = NO;
 	self.web.opaque = NO;
-	self.web.backgroundColor = UIColor.blackColor;
+	self.web.backgroundColor = UIColor.clearColor;          /* (the view under it is black) */
+	self.web.scrollView.backgroundColor = UIColor.clearColor;
+	self.media.web = self.web;
 	/* a television's page fills the screen: no safe area */
 	self.web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
 	[self.view addSubview:self.web];
@@ -135,6 +130,12 @@ static NSString *const page_script =
 {
 	NSLog(@"TubeTV: %@", why);
 	self.status.hidden = NO;
+	/* The Pi has no clock of its own: until the network has set the time (it is 1970) every certificate is invalid */
+	if (time(NULL) < 1700000000) {
+		self.status.text = @"Waiting for the time from the network\u2026";
+		dispatch_after(dispatch_time(0, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self load]; });
+		return;
+	}
 	self.status.text = [why stringByAppendingString:@"\n\nPlay/Pause: try again"];
 }
 
@@ -163,6 +164,7 @@ static NSString *const page_script =
 - (void)webViewWebContentProcessDidTerminate:(id)web
 {
 	(void)web;
+	[self.media close];
 	if (++self.crashes <= 3) {
 		NSLog(@"TubeTV: the page's process ended (%lu): loading again", (unsigned long)self.crashes);
 		[self load];
@@ -182,6 +184,12 @@ static NSString *const page_script =
 {
 	(void)controller;
 	NSLog(@"TubeTV: %@", [message valueForKey:@"body"]);
+}
+
+/* another app is on the screen */
+- (void)pause
+{
+	[self.web evaluateJavaScript:@"document.querySelectorAll('video').forEach(v => v.pause())" completionHandler:nil];
 }
 
 - (void)leave
@@ -325,6 +333,12 @@ static NSString *const page_script =
 	self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
 	self.window.rootViewController = [TubeViewController new];
 	[self.window makeKeyAndVisible];
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene
+{
+	(void)scene;
+	[(TubeViewController *)self.window.rootViewController pause];
 }
 
 @end

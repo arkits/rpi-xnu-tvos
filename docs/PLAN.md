@@ -42,7 +42,8 @@ Measured on a 4 GB Pi 4B on 23 and 24 December:
 
 **After that**
 
-- **Our apps on the real Pi.** Debug plays its films there, and YouTube Web can be browsed; Jellyfin and Files have run in QEMU only.
+- **Our apps on the real Pi.** Debug plays its films there, and YouTube Web can be browsed. YouTube's videos (with the Media Source of
+  our own), Jellyfin and Files have run in QEMU only.
 - **H.264 on the Pi 4's decoder.** The processor decodes it now, with Apple's own decoder. How well a Pi keeps up with that is
   to be measured first.
 - **Ethernet with interrupts.** The driver looks at the hardware every millisecond.

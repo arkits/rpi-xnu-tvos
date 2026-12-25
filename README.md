@@ -36,7 +36,7 @@ README with screenshots.
 |---|---|
 | [Jellyfin](userland/jellyfin/README.md) | films, series and music from a Jellyfin server |
 | [Files](userland/files/README.md) | pictures, text, PDFs and video on SMB servers |
-| [YouTube Web](userland/youtube/README.md) | `youtube.com/tv` in WebKit; browsing works, most videos don't play |
+| [YouTube Web](userland/youtube/README.md) | `youtube.com/tv` in WebKit; videos play in 720p (in QEMU; the version with that isn't on a real Pi yet) |
 | [Debug](userland/debug/README.md) | sensors, buttons, screen tests, network, decoders |
 | [Hello](userland/hello/README.md) | the smallest app: copy it to make your own |
 

@@ -28,6 +28,9 @@ DENY = [
     'com.apple.fud', 'softwareupdate', 'mobile_obliterator', 'obliterat', 'restore',
     'storage_mounter', 'backupd', 'jetsamproperties', 'osanalytics', 'syncdefaultsd',
     'camerad', 'cameraispd', 'usb', 'thermalmonitord',
+    # software updates, without softwareupdated (above): some 20 hours after the start these two ask each other about 200
+    # times a second without end: 1.4 processors and a log written to the stick all the time (seen on the Pi)
+    'tvosupdated', 'sucontrollerd',
 ]
 
 # Lean (the default; --full keeps them): services of an Apple ID, iCloud, Siri and analytics, with no account,

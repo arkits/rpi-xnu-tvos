@@ -1,0 +1,152 @@
+<!doctype html><meta charset=utf-8>
+<!-- The page tests/run.sh plays: MediaSource with small pieces, pauses, seeks, another size, a removal and the end. Says "PASS ..." or "FAIL ..." for each. -->
+<style>body{margin:0;background:#024}video{position:absolute;left:160px;top:60px;width:960px;height:540px}h1{position:absolute;left:180px;top:70px;color:#fff;font:40px sans-serif}</style>
+<div><video id=v></video></div><h1 id=h>over the film</h1>
+<script>
+const tell = s => { document.title = s; try { webkit.messageHandlers.tube.postMessage(s); } catch (e) { console.log(s); } };
+let failed = 0;
+const check = (ok, what) => { if (!ok) failed++; tell((ok ? 'PASS ' : 'FAIL ') + what); };
+const wait = s => new Promise(r => setTimeout(r, s * 1000));
+const event = (o, n, s = 8) => Promise.race([new Promise(r => o.addEventListener(n, () => r(true), { once: true })), wait(s).then(() => false)]);
+const until = async (f, s = 8) => { const end = performance.now() + s * 1000; while (!f() && performance.now() < end) await wait(0.05); return !!f(); };
+const V = 'video/mp4; codecs="avc1.4d401f"', A = 'audio/mp4; codecs="mp4a.40.2"';
+const near = (a, b, d) => Math.abs(a - b) <= d;
+addEventListener('error', e => check(false, 'script: ' + e.message));
+addEventListener('unhandledrejection', e => check(false, 'promise: ' + e.reason));
+/* #leave: the app goes to the background while the film plays, and comes back (scripts/test-youtube.sh) */
+const leave = async (video, audio) => {
+	const ms = new MediaSource();
+	v.src = URL.createObjectURL(ms);
+	await event(ms, 'sourceopen');
+	for (const [type, all] of [[V, video], [A, audio]]) {
+		const b = ms.addSourceBuffer(type);
+		for (const f of all) { b.appendBuffer(f); await event(b, 'updateend'); }
+	}
+	ms.endOfStream();
+	await v.play();
+	await wait(3);
+	const paused = event(v, 'pause', 60), hidden = event(document, 'visibilitychange', 60);
+	tell('PLAYING');
+	check(await paused, 'paused when the app is left');
+	const at = v.currentTime;
+	await hidden;
+	await event(document, 'visibilitychange', 60);
+	await wait(1);
+	check(near(v.currentTime, at, 0.3), 'still at ' + v.currentTime.toFixed(2) + ' after it, from ' + at.toFixed(2));
+	const frames = v.getVideoPlaybackQuality().totalVideoFrames;
+	await v.play();
+	await wait(3);
+	h.textContent = 'plays again';
+	check(v.currentTime > at + 2, 'plays again, at ' + v.currentTime.toFixed(2));
+	v.pause();
+	check(v.getVideoPlaybackQuality().totalVideoFrames >= frames, 'frames ' + v.getVideoPlaybackQuality().totalVideoFrames);
+	tell(failed ? 'RESULT FAIL ' + failed : 'RESULT PASS');
+};
+(async () => {
+	const load = async n => new Uint8Array(await (await fetch(n)).arrayBuffer());
+	const [v720, v360, a] = await Promise.all(['v720.mp4', 'v360.mp4', 'a.mp4'].map(load));
+	/* the header, and each moof with its mdat */
+	const cut = b => {
+		const d = new DataView(b.buffer), out = [];
+		let start = 0;
+		for (let i = 0; i + 8 <= b.length;) {
+			const n = d.getUint32(i), t = String.fromCharCode(...b.subarray(i + 4, i + 8));
+			if (t === 'moof') { out.push(b.subarray(start, i)); start = i; }
+			i += n;
+		}
+		out.push(b.subarray(start));
+		return out;
+	};
+	const V7 = cut(v720), V3 = cut(v360), AA = cut(a), events = [];
+	if (location.hash === '#leave') return leave(V7, AA);
+	check(MediaSource.isTypeSupported(V) && MediaSource.isTypeSupported(A), 'H.264 and AAC are played');
+	check(!['video/webm; codecs="vp9"', 'video/mp4; codecs="av01.0.05M.08"', V + '; height=99999', V + '; framerate=9999', V + '; eotf=catavision',
+	    A + '; channels=99', 'audio/webm; codecs="opus"', V + '; cryptoblockformat=invalid', V + '; bitrate=99999999999'].some(t => MediaSource.isTypeSupported(t)), 'the others are not');
+	for (const n of 'loadstart loadedmetadata loadeddata canplay canplaythrough play playing waiting pause seeking seeked ended durationchange resize error'.split(' '))
+		v.addEventListener(n, () => events.push(n));
+	const ms = new MediaSource();
+	check(ms instanceof EventTarget && ms.readyState === 'closed', 'a new MediaSource is closed');
+	v.src = URL.createObjectURL(ms);
+	check(await event(ms, 'sourceopen') && ms.readyState === 'open', 'sourceopen');
+	const vb = ms.addSourceBuffer(V), ab = ms.addSourceBuffer(A);
+	check(ms.sourceBuffers.length === 2 && ms.sourceBuffers[0] === vb, 'two source buffers');
+	const add = async (b, d) => { b.appendBuffer(d); if (!await event(b, 'updateend')) check(false, 'updateend'); };
+	let refused = '';
+	vb.appendBuffer(V7[0]);
+	try { vb.appendBuffer(V7[0]); } catch (e) { refused = e.name; }
+	check(refused === 'InvalidStateError' && vb.updating, 'no appending while updating');
+	await event(vb, 'updateend');
+	await add(ab, AA[0]);
+	check(await until(() => v.readyState === 1) && v.videoWidth === 1280 && v.videoHeight === 720, 'metadata: ' + v.videoWidth + 'x' + v.videoHeight);
+	ms.duration = 20.03;
+	const length = v.duration;
+	/* the first fragments, in small pieces */
+	for (const [b, all] of [[vb, V7], [ab, AA]]) for (const f of all.slice(1, 4)) for (let i = 0; i < f.length; i += 40000) await add(b, f.subarray(i, i + 40000));
+	check(v.buffered.length === 1 && v.buffered.start(0) < 0.1 && v.buffered.end(0) > 1, 'buffered to ' + v.buffered.end(0).toFixed(2) + ' of ' + length.toFixed(2));
+	const began = v.play();
+	check(!v.paused, 'plays');
+	await began;
+	await wait(1);
+	const t0 = v.currentTime, p0 = performance.now();
+	await wait(1.5);
+	const ran = v.currentTime - t0, took = (performance.now() - p0) / 1000;
+	check(near(ran, took, 0.15), 'its clock: ' + ran.toFixed(2) + ' s in ' + took.toFixed(2) + ' s');
+	check(['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing'].every(n => events.includes(n)), 'events: ' + events.join(' '));
+	const end = v.buffered.end(0);
+	check(await until(() => events.includes('waiting'), end + 3) && near(v.currentTime, end, 0.25), 'waits at ' + v.currentTime.toFixed(2) + ', the end of what is there');
+	check(v.readyState <= 2 && !v.paused, 'readyState ' + v.readyState);
+	/* the rest from there in the other size */
+	events.length = 0;
+	vb.changeType && vb.changeType(V);
+	await add(vb, V3[0]);
+	for (const f of V3.slice(4)) await add(vb, f);
+	for (const f of AA.slice(4)) await add(ab, f);
+	check(await until(() => events.includes('playing')), 'goes on when there is more');
+	check(v.videoWidth === 640 && v.buffered.length === 1, 'the other size: ' + v.videoWidth + 'x' + v.videoHeight);
+	v.pause();
+	await wait(0.2);
+	const still = v.currentTime;
+	await wait(0.5);
+	check(v.paused && v.currentTime === still && events.includes('pause'), 'pause at ' + still.toFixed(2));
+	for (const to of [0.5, v.duration - 3, v.duration / 2]) {
+		v.currentTime = to;
+		check(v.seeking && near(v.currentTime, to, 0.01) && await event(v, 'seeked') && !v.seeking && near(v.currentTime, to, 0.05), 'seek to ' + to.toFixed(2));
+	}
+	vb.remove(0, 2);
+	await event(vb, 'updateend');
+	check(v.buffered.start(0) >= 1.9, 'removed: from ' + v.buffered.start(0).toFixed(2));
+	v.currentTime = 0.5;
+	await wait(0.7);
+	check(v.seeking && v.readyState === 1, 'a seek to what is not there waits');
+	await add(vb, V7[0]);
+	for (const f of V7.slice(1, 4)) await add(vb, f);
+	check(await until(() => !v.seeking), 'and ends when it is there');
+	v.muted = false; v.volume = 0.5;
+	check(v.volume === 0.5 && !v.muted, 'volume');
+	v.playbackRate = 2;
+	await v.play();
+	await wait(1);
+	const t1 = v.currentTime, p1 = performance.now();
+	await wait(1);
+	check(near((v.currentTime - t1) / ((performance.now() - p1) / 1000), 2, 0.25), 'twice as fast');
+	v.playbackRate = 1;
+	v.currentTime = v.duration - 1.5;
+	ms.endOfStream();
+	check(ms.readyState === 'ended', 'endOfStream');
+	check(await event(v, 'ended') && v.ended && v.paused && near(v.currentTime, v.duration, 0.1), 'ended at ' + v.currentTime.toFixed(2) + ' of ' + v.duration.toFixed(2));
+	const q = v.getVideoPlaybackQuality();
+	check(q.totalVideoFrames > 30, 'frames ' + q.totalVideoFrames + ', dropped ' + q.droppedVideoFrames);
+	v.currentTime = 3;
+	await v.play();
+	await wait(1);
+	check(!v.ended && v.currentTime > 3.5, 'again from 3 s');
+	h.textContent = 'still at ' + v.currentTime.toFixed(2);
+	v.pause();
+	tell('READY ' + v.currentTime.toFixed(2));
+	await wait(window.HOLD || 2);
+	v.removeAttribute('src');
+	v.load();
+	check(await until(() => ms.readyState === 'closed') && !v.duration && ms.sourceBuffers.length === 0, 'taken away');
+	tell(failed ? 'RESULT FAIL ' + failed : 'RESULT PASS');
+})();
+</script>
