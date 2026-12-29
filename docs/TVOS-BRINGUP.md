@@ -897,6 +897,10 @@ Both were tried in QEMU with HVF and its GENET network, not yet on a Pi.
   while a film plays and comes back, `GL=software` draws with OpenGL ES; all PASS on 2026-12-25. With `URL=` YouTube's own
   page was played as a guest for a minute (720p, 30 a second). One film of 2005 with 15 frames a second is refused by the page
   with WebKit's own Media Source too.
+- **Protected videos** (2026-12-28, first seen on the Pi). "This video format is not supported" with Media Source there: the
+  page's answer to `/player` had 35 formats for that video, all with `drmFamilies` WIDEVINE and PLAYREADY, so nothing is left
+  to play; WebKit's own Media Source on the Mac is refused as well. Five other videos came without protection and played. The
+  same video on `www.youtube.com/watch` with a desktop browser's User-Agent has no protected format and plays with `mse.js`.
 - **JavaScript** runs in WebKit's interpreter, without the JIT, so expect the page to be slow on a Pi (not measured).
 
 #### JellyTV and FilesTV

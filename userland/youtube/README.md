@@ -4,8 +4,11 @@
 
 ![YouTube Web playing Big Buck Bunny (Blender Foundation, CC BY 3.0)](../../docs/tvos-tubetv.png)
 
-Videos play in H.264, up to 720p at 30 frames a second. Tried in QEMU; on a real Pi only an earlier version ran, which could
-browse but played few videos. All of it was tried as a guest; signing in, which is the page's own, wasn't.
+Videos play in H.264, up to 720p at 30 frames a second, in QEMU. On a real Pi the page opens and scrolls at about 60 frames a
+second, but no video has played there yet. All of it was tried as a guest; signing in, which is the page's own, wasn't.
+
+**Some videos never play here:** "This video format is not supported". YouTube sends those to televisions only with copy
+protection (Widevine, PlayReady), which this app doesn't have. Its ordinary website has the one tried without it.
 
 ## Keys
 
