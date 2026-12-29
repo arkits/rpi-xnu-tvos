@@ -26,6 +26,7 @@ twice with it in one boot, the third start is without.
 | `eagl_slots.txt`, `mkeagl.py` | the table of functions that CoreAnimation calls, and the script that makes it |
 | `gl_osmesa.c`, `board/gl.h` | the way to Mesa |
 | `window_server.c` | the changes to QuartzCore in `backboardd`'s memory; each only if the code there is tvOS 26.4's (23L243) |
+| `later.h` | keeps a picture's draws until it is complete and makes them in an order that needs few passes (`gllater=0`: off) |
 | `boxes.h` | which parts of a frame have to be copied |
 | `glprof.c`, `glprof.h` | a sampling profiler of the drawing thread (boot-arg `glprof=1`) |
 | `test/boxes_test.c` | the test of `boxes.h` |

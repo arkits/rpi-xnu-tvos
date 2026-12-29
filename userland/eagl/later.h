@@ -20,7 +20,7 @@
  *   - pictures that are only blurred or shrunk are drawn at half or a quarter of their size (later_shrink());
  *   - for whoever reads the picture that is shown while it is being drawn, that part of it is drawn a second time in a place
  *     of its own (later_again()), so that the picture itself is drawn in one pass.
- * What comes out is the same but for a level or two of 255 (blurred backgrounds up to ten while something moves, because of
+ * What comes out is the same but for a level or two of 255 (blurred backgrounds up to five while something moves, because of
  * the smaller ones). gllater=0 turns it off; gllater=check draws everything both ways and compares; eagl.c has the others.
  *
  * What is not followed here (a GL call that is not known, a program that is not CoreAnimation's plain kind, vertices
@@ -1552,7 +1552,8 @@ later_slot(GLuint texture, int width, int height, struct later_box box, unsigned
  *
  * Here such a texture gets a smaller twin, which is drawn into and read instead of it:
  *   - at half its size, if all who read it make it four times smaller or more, or are themselves such a twin;
- *   - at a quarter, if all that is drawn into it is something small made larger (six times and more).
+ *   - at a quarter, if besides it is drawn from such a twin, or if all that is drawn into it is something small made larger
+ *     (six times and more).
  * Places in textures go from 0 to 1, whatever their size, so nothing else changes for those who draw and read.
  *
  * If the texture is not written over in the same picture, somebody might still read it later on: the twin is held for that, and is
@@ -1788,13 +1789,27 @@ later_shrink(void)
 				x = (float)(op->box.x1 - op->box.x0) / (float)(from.x1 - from.x0);
 				y = (float)(op->box.y1 - op->box.y0) / (float)(from.y1 - from.y0);
 				x = x > y ? x : y;
-				most = x > .9f && x < 1.1f ? own : x < .3f ? 1 + own : 0;
+				most = x > .9f && x < 1.1f ? own : x < .3f ? 2 + own : 0;
 				u->by = most < u->next ? (int)i : u->by;
 				u->next = most < u->next ? most : u->next;
 			}
 		}
 		for (unsigned u = 0; u < count; u++) {
 			wholes[u].shift = wholes[u].read ? wholes[u].next : 0;
+		}
+	}
+	/* (the first of a chain, which reads something sharp: half its size, so that each step makes one pixel of four, none is missed) */
+	for (unsigned i = 0; i < later.count; i++) {
+		const struct later_op *op = &later.ops[i];
+		struct later_whole *w = whole_of[i] >= 0 ? &wholes[whole_of[i]] : NULL;
+
+		for (unsigned r = 0; r < 4 && w != NULL && w->shift == 2 && !w->smooth && !op->dead; r++) {
+			const struct later_box from = op->read[r].texture != 0 ? later_touched(&op->read[r]) : (struct later_box){ 0, 0, 0, 0 };
+
+			if (op->read[r].texture != 0 && !later_noise(&op->read[r]) && (whole_read[i][r] < 0 || wholes[whole_read[i][r]].shift == 0) &&
+			    op->read[r].twin == 0 && op->box.x1 - op->box.x0 < 3 * (from.x1 - from.x0)) {
+				w->shift = 1;
+			}
 		}
 	}
 	for (unsigned u = 0; u < count && pass_lines(); u++) {

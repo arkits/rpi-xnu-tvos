@@ -1388,6 +1388,36 @@ kernel now does nothing there on the Pi 4 and 5 (`idleflush=1`: as before).
   storing tiles between them is half of its time. A new texture takes about 6 ms, most of them while Settings opens (2.3 s). The first two seconds
   of scrolling run at 19-25 frames a second.
 
+**Fewer passes** (`userland/eagl/later.h`, 28 December, in QEMU). The V3D draws tile by tile into its own memory; each time
+CoreAnimation goes from one texture to another, the tiles are stored, and loaded again later. That costs about 1 ms a
+megapixel, and an ordinary picture of the Home screen loaded 8.5 and stored 8.5, in 56 passes. The draws are now written down
+until the picture is complete, and then made in an order that needs few passes; what nobody would see is left out, small
+textures share one, corners are rounded in the picture's own fourth channel, and what is only blurred is drawn at half or a
+quarter of its size. The head of `later.h` lists it all.
+
+| Megapixels of tiles | loaded | stored | to the display | on the Pi, reckoned |
+|---|---|---|---|---|
+| an ordinary picture, before | 8.5 | 8.5 | 2.1 loaded, 2.1 stored | 21 ms |
+| an ordinary picture, now | 0.4 | 3.4 | 2.1 stored | 6 ms |
+| the first one after a key (two wallpapers blurred), now | 0.9 | 13.3 | 2.1 stored | 16 ms |
+| some pictures while an app opens | 10 | 27 | 2.1 stored | 39 ms |
+
+- The picture is drawn in one pass, so Mesa stores each tile twice, in the texture and in the display's surface
+  (`v3d_tlb_blit_fast`), and nothing is loaded for the copy: 141 copies of 209 in a test.
+- `gllater=check` with `WSGL=software` draws every picture both ways and compares the textures: the screen differs by at
+  most 3 of 255 on the Home screen and 5 while an app opens. The pill at the top right differs by up to 113, also with the
+  order left as it was (`gllater_same=1`): it is the check or the software driver.
+- `gllater=0` turns it off. The V3D itself has not drawn this yet: that and the times are for the Pi to say.
+- Mesa asked the kernel for some 75 new buffers a second, up to 47 ms in one picture on the Pi. Sizes now go in steps
+  of an eighth, and free buffers are kept for 15 s, 128 MB at most.
+
+**The processors in the first minute.** `tvpi_top=1` names twelve processes, and the first line counts from the start of the
+machine. On the Pi all four processors are busy for the first minute, and the Home screen's thread has to wait its turn.
+- 25 more daemons are left out (`LEAN` in `tools/trim-jobs.py`): start-up takes about half the processor time (35 s to 18 on
+  the Mac's cores). Home, Settings, video, sound and the YouTube app work without them.
+- Two of the kernel's threads looked at a register all the time, for the end of a write to the stick and for room in the
+  serial port's FIFO: 22% of a processor. They sleep now. `uart_slow=1` gives QEMU's serial port the speed of a real one.
+
 **Open: one "Non-monotonic time" panic in QEMU.** Once, in one QEMU run: `check_monotonic_time` in `thread_invoke`
 on CPU 0, last_dispatch 1.9 ms after the time just read, in a thread blocked in USB-root disk I/O
 (`ux_wait_event`). The loader zeroes CNTVOFF_EL2 on every core and nothing in the kernel writes the timebase. A second
