@@ -10,6 +10,7 @@
 #   WSGL_KEYS="..." then these keys (QEMU's names), one every WSGL_KEY_S (20) seconds.
 #   WSGL_NET=1      the Pi's Ethernet (QEMU's GENET model) on QEMU's user network, so tvOS reaches the internet.
 #   WSGL_QEMU="..." more arguments for QEMU (tools/glcost: -plugin ...).
+#   HVF=1           on the Mac's own cores: a run takes a minute or two, and moves come as fast as on the Pi.
 #   WSGL_SWITCH=1   then the key G on the serial console: backboardd again, without OpenGL ES (switched.png).
 # Results: build/qemu-wsgl/{serial.log,home.png,later.png}
 set -euo pipefail
@@ -22,13 +23,14 @@ mkdir -p "$out"; rm -f "$out"/serial.log "$out"/*.ppm "$out"/*.png "$out"/m.sock
 mkfile -n 4k "$out/empty.img"
 make -C "$XOP/loader" BUILD_DIR="$out/obj" PI4_SINGLE_CORE=0 TEST_ENTROPY=1 \
   ROOT_IMAGE="$out/empty.img" ROOTDEV=sd0 IDENTITY="$RPX_ROOT/build/identity/identity.h" \
-  BOOTARGS="-v usbroot=2 vnet=0 launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 v3d_wait=${V3D_WAIT:-5} exec_env=backboardd:TVPI_GL=$how ${WSGL_ARGS:-}" \
+  BOOTARGS="-v usbroot=2 vnet=0 launchd_unsecure_cache=1 slto_us=1000000 tlto_us=1000000 ml-timeout-lock-panic-scale=20 v3d_wait=${V3D_WAIT:-5} exec_env=backboardd:TVPI_GL=$how ${WSGL_ARGS:-}" \
   SWIFTC="$SWIFTC" LLD="$LLD" OBJCOPY="$OBJCOPY" all >"$out/make.log" 2>&1
 export RPX_XHCI=1 RPX_GIC_SECURITY=1 RPX_RASPI4B_REV=0xc03114
 net=()
 if [ -n "${WSGL_NET:-}" ]; then export RPX_GENET=1; net=(-nic user); fi
 M=$out/m.sock; L=$out/serial.log
-"$QEMU" -M raspi4b -kernel "$out/obj/loader.img" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" -m 4G \
+accel=; [ "${HVF:-0}" = 0 ] || accel="-accel hvf -global cortex-a72-arm-cpu.has_el3=off -global cortex-a72-arm-cpu.has_el2=off"
+"$QEMU" -M raspi4b $accel -kernel "$out/obj/loader.img" -dtb "$XOP/loader/firmware/bcm2711-rpi-4-b.dtb" -m 4G \
   -display none -chardev socket,id=ser0,path="$out/serial.sock",server=on,wait=off,logfile="$L" \
   -serial chardev:ser0 -monitor unix:"$M",server,nowait \
   -drive if=none,id=stick,format=raw,snapshot=on,file="$img" -device usb-storage,bus=usb-bus.1,port=1,drive=stick \

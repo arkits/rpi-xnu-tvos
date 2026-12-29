@@ -16,7 +16,7 @@ xcrun nm -gU "$MESA" | awk '{print $3}' | sed -n 's/^_\(gl[A-Z]\)/\1/p' > "$OBJ/
 python3 "$HERE/mkeagl.py" "$HERE/eagl_slots.txt" "$XML" "$OBJ/exported-gl.txt" "$HERE/eagl.c" > "$OBJ/eagl_gen.h" 2> "$OBJ/mkeagl.log" \
   || { cat "$OBJ/mkeagl.log" >&2; exit 1; }
 cat "$OBJ/mkeagl.log"
-xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -dynamiclib -Os -Wall -Wextra -Wno-unused-parameter \
+xcrun --sdk appletvos clang -target arm64-apple-tvos26.0 -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter \
   -I"$OBJ" -I"$HERE" -framework CoreFoundation -framework IOSurface -lobjc \
   -install_name /usr/local/lib/libtvpi-gl.dylib -o "$OUT" \
   "$HERE/eagl.c" "$HERE/gl_osmesa.c" "$HERE/window_server.c" "$HERE/glprof.c" "$MESA"

@@ -18,6 +18,7 @@ An entry is called as entry(table[0], arguments...). What is generated for it:
 The header is in two parts: with EAGL_GEN_DECLARATIONS defined, the types and the prototypes of
 the library's functions; with EAGL_GEN_TABLE, the functions and eagl_fill_table().
 """
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -52,6 +53,12 @@ by_hand = set(re.findall(r'^my_(gl\w+)\(', open(source_path).read(), re.M))
 # that all of every picture may have changed.
 untracked = re.compile(r'gl(BlitFramebuffer|CopyTexImage|CopyImage|DrawRange|MultiDraw|Draw\w*(Instanced|Indirect|BaseVertex)|'
                        r'ClearBuffer|ResolveMultisample|CopyTexSubImage3D|Tex(Sub)?Image3D|FramebufferTextureLayer)')
+
+# Calls that change nothing that is drawn: they needn't wait for the draws that are made later (later.h). Before any other
+# that has no function written by hand, what waits is drawn.
+harmless = re.compile(r'gl(Get(Error|UniformLocation|AttribLocation|String\w*|Program\w*|Shader\w*)|Gen(Textures|Framebuffers)|'
+                      r'PixelStorei|LabelObjectEXT|DeleteSync\w*|CreateProgram|AttachShader|BindAttribLocation|ValidateProgram|'
+                      r'ClearStencil|IsEnabled)$')
 
 def trace_format(ctype):
     if '*' in ctype or ctype in ('GLsync', 'GLeglImageOES', 'GLDEBUGPROC', 'GLDEBUGPROCKHR'):
@@ -108,7 +115,8 @@ for offset, used, names in slots:
         entries.append((offset, choice[0], 'pass', choice[1]))
         needed[choice[1]] = protos[choice[0]]
 # ... and what the functions written by hand call
-for name in set(re.findall(r'(?<![\w])(gl[A-Z]\w*)\s*\(', open(source_path).read())):
+for name in set(re.findall(r'(?<![\w])(gl[A-Z]\w*)\s*\(', open(source_path).read() +
+                           open(os.path.join(os.path.dirname(source_path), 'later.h')).read())):
     if name in exported and name in protos:
         needed.setdefault(name, protos[name])
 for name in sorted(needed):
@@ -124,6 +132,8 @@ for offset, name, kind, function in entries:
         args = ', '.join(p[1] for p in params)
         emit('static %s\nslot_%04x(void *context%s)\n{' % (ret, offset, ''.join(', %s %s' % p for p in params)))
         emit('\tEAGL_ENTER(context, %#x);' % offset)
+        if not harmless.match(name) and not untracked.match(name):
+            emit('\tlater_all(context, %s);' % ('LATER_FENCE' if 'Sync' in name else 'LATER_CALL'))
         if untracked.match(name):
             emit('\teagl_untracked(context, %#x);' % offset)
         emit('\tif (eagl_tracing) {\n\t\teagl_trace("%s(%s)\\n"%s);' % (name, ', '.join(trace_format(p[0]) for p in params),

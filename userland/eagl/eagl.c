@@ -273,7 +273,7 @@ struct eagl {
 	GLuint writer;                  /* ... and one to copy a frame into its surface with (blit_targets) */
 	GLuint program;                 /* the one in use, as CoreAnimation has it */
 	GLuint plain, lookup;           /* programs of ours for when that is none (plain_draw_begin()) */
-	GLint plain_matrix, plain_textured, lookup_matrix;
+	GLint plain_matrix, plain_place, plain_textured, lookup_matrix;
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
 	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
@@ -282,6 +282,7 @@ struct eagl {
 	GLint unclear_box[4];
 	GLfloat unclear_colour[4];
 	GLboolean unclear_boxed;
+	GLfloat clear_colour[4];        /* what glClearColor() last said */
 	struct tight {                  /* CoreAnimation's textures drawn into: see tight_clear() */
 		GLuint texture;
 		GLint width, height;
@@ -344,7 +345,7 @@ struct eagl {
 	unsigned calls, draws, triangles, uploads, clears, last_draws;
 	/* tvpi: of a frame's time, how much was inside GL calls (Mesa's processor time and its waits), and its longest call */
 	uint64_t gl_us, gl_most_us;
-	unsigned gl_most_offset;
+	unsigned gl_most_offset, last_slot;
 	uint64_t upload_bytes, began, attaching, flushing;
 	/* everything so far */
 	unsigned frames, shaders, programs, errors, shared, refused;
@@ -448,6 +449,7 @@ eagl_enter(struct eagl *e, unsigned offset)
 		current = e;
 	}
 	slot_calls[offset / 8]++;
+	e->last_slot = offset / 8;
 	e->calls++;
 	{
 		/* (for tools/glcost, which counts in QEMU what the call runs; to the processor a NOP) */
@@ -572,9 +574,11 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 static void pass_report(struct eagl *e);
 static void tight_report(struct eagl *e);
 
+static void later_report(struct eagl *e);
 static void
 summary(struct eagl *e)
 {
+	later_report(e);
 	unsigned frames = e->frames ? e->frames : 1;
 
 	say("hakios-gl: after %u frames: %llu calls, %llu draws and %llu triangles a frame on average; the most in one: "
@@ -912,6 +916,14 @@ surface_changed(struct eagl *e, struct image *image)
 	return true;
 }
 
+/* (later.h: draws made later, in a better order) */
+static void later_all(struct eagl *e, unsigned why);
+static void later_touch(struct eagl *e, GLuint name, unsigned why);
+static void later_size(GLuint name, GLsizei width, GLsizei height, bool plain, bool image);
+static void later_ours(GLuint name, GLint place);
+static bool later_waits(struct eagl *e);
+static void later_report(struct eagl *e);
+
 /* Somebody is about to read this surface's memory: a frame that was left out of it goes in now. */
 static void target_to_surface(struct eagl *e, struct image *image);
 static void
@@ -922,6 +934,7 @@ surface_settle(struct eagl *e, IOSurfaceRef surface)
 
 		if (image->surface == surface && image->owed) {
 			image->owed = image->displayed = false;
+			later_all(e, 0);
 			target_to_surface(e, image);
 			glFlush();
 		}
@@ -944,6 +957,7 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	surface_settle(e, surface);
+	later_touch(e, image->texture, 3);
 	damage(image->texture, NULL);
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
 		say("hakios-gl: an IOSurface cannot be locked\n");
@@ -1289,6 +1303,10 @@ frame_begin(struct eagl *e)
  * library has been waited for already.
  */
 static void frame_functions(struct eagl *e);
+static unsigned pass_lines_left;        /* (glpasses=S,N) */
+static int later_soft;                  /* boot-arg gllater_soft=1: the software driver's frames wait for the display's copy too */
+static bool pass_lines(void);
+static void pass_end(void);
 static void
 frame_end(struct eagl *e, bool finished)
 {
@@ -1297,11 +1315,14 @@ frame_end(struct eagl *e, bool finished)
 	unsigned copied = 0, in_place = 0;
 
 	clear_now(e);
+	if (!later_waits(e)) {
+		later_all(e, finished ? 1 : 6);
+	}
 	before = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
 		struct image *image = &e->images[i];
 
-		if (image->target && image->drawn && image->mirror != 0 && image->displayed && image->unshown < UNSHOWN_MOST && !mirror_always) {
+		if (image->target && image->drawn && (image->mirror != 0 || later_soft) && image->displayed && image->unshown < UNSHOWN_MOST && !mirror_always) {
 			/*
 			 * tvpi: a picture whose frames go into the display's surface straight from the texture. Nobody reads its
 			 * own surface then, so 8 MB a frame are not copied there: only when somebody does (surface_settle()), or
@@ -1361,6 +1382,11 @@ frame_end(struct eagl *e, bool finished)
 		return;
 	}
 	after = now_us();
+	if (pass_lines()) {
+		pass_end();
+		pass_lines_left--;
+		say("gl-pass: frame %u ends at %llu ms: %u draws, %u clears\n", e->frames + 1, after / 1000, e->draws, e->clears);
+	}
 	e->in_frame = false;
 	e->frames++;
 	if (latency_lines) {
@@ -1486,9 +1512,72 @@ static struct {
 	uint64_t boxed_pixels;          /* what the passes covered, so */
 } passes;
 
+/*
+ * boot-arg glpasses=S,N: from S seconds on, a line for each pass of N frames with drawing: into what, how much of it, and
+ * every draw: its program, '=' if it is not blended, the picture it reads, and the box it is held to.
+ */
+static uint64_t pass_lines_at;
+static unsigned pass_lines_left;
+static struct {
+	char text[900];
+	size_t used;
+	unsigned draws;
+	GLint size[2];
+	bool surface;
+} pass_line;
+
+static bool
+pass_lines(void)
+{
+	return pass_lines_left != 0 && now_us() >= pass_lines_at;
+}
+
+/* A draw of the open pass (scissor: what it is held to, or NULL). */
+static void
+pass_line_draw(struct eagl *e, const GLint *scissor)
+{
+	size_t left = sizeof(pass_line.text) - pass_line.used;
+	GLint width = 0, height = 0;
+
+	if (!pass_lines()) {
+		return;
+	}
+	pass_line.draws++;
+	if (left < 90) {
+		return;
+	}
+	if (e->bound[0] != 0) {
+		glActiveTexture(0x84c0 /* GL_TEXTURE0 */);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+		glActiveTexture(0x84c0 + e->unit);
+	}
+	pass_line.used += (size_t)snprintf(pass_line.text + pass_line.used, left, " p%u%s<%u:%dx%d", e->program,
+	    glIsEnabled(GL_BLEND) ? "" : "=", e->bound[0], width, height);
+	left = sizeof(pass_line.text) - pass_line.used;
+	if (scissor != NULL) {
+		pass_line.used += (size_t)snprintf(pass_line.text + pass_line.used, left, "@%d,%d+%dx%d", scissor[0], scissor[1],
+		    scissor[2], scissor[3]);
+	}
+}
+
+static void
+pass_line_end(void)
+{
+	if (pass_lines()) {
+		say("gl-pass: frame %u fb %u tex %u (%ux%u%s): %s, box %d,%d+%dx%d%s; %u draws:%s\n", passes.frame + 1, passes.framebuffer,
+		    passes.colour, pass_line.size[0], pass_line.size[1], pass_line.surface ? " surface" : "",
+		    passes.cleared ? "cleared" : "kept", passes.box[0], passes.box[1], passes.box[2] - passes.box[0],
+		    passes.box[3] - passes.box[1], passes.unboxed ? " NOT HELD" : "", pass_line.draws, pass_line.text);
+	}
+}
+
 static void
 pass_end(void)
 {
+	if (passes.open) {
+		pass_line_end();
+	}
 	if (passes.open) {
 		passes.boxed_pixels += passes.unboxed ? passes.area :
 		    (uint64_t)(passes.box[2] - passes.box[0]) * (uint64_t)(passes.box[3] - passes.box[1]);
@@ -1533,6 +1622,12 @@ pass_note(struct eagl *e, bool clear)
 		passes.colour = e->colour;
 		passes.cleared = false;
 		passes.area = area;
+		if (pass_lines_left != 0) {
+			memset(&pass_line, 0, sizeof(pass_line));
+			pass_line.size[0] = viewport[2];
+			pass_line.size[1] = viewport[3];
+			pass_line.surface = e->colour != 0 && image_of(e, e->colour) != NULL;
+		}
 		memset(passes.box, 0, sizeof(passes.box));
 		passes.unboxed = false;
 		passes.passes++;
@@ -1986,6 +2081,19 @@ tight_report(struct eagl *e)
 }
 
 /* Something is about to be drawn into the framebuffer that is bound. */
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0                     0x84c0
+#endif
+#ifndef GL_FLOAT
+#define GL_FLOAT                        0x1406
+#endif
+#ifndef GL_UNSIGNED_SHORT
+#define GL_UNSIGNED_SHORT               0x1403
+#endif
+static void *ca_context;
+static int plain_draws;
+#include "later.h"
+
 static void
 drawing(struct eagl *e)
 {
@@ -2016,6 +2124,7 @@ eagl_untracked(struct eagl *e, unsigned offset)
 	}
 	clear_now(e);
 	drawing(e);
+	later_all(e, LATER_CALL);
 	if (e->colour != 0) {
 		tight_lost(e, e->colour);
 	}
@@ -2077,8 +2186,23 @@ my_glClear(void *context, GLbitfield mask)
 			pass_box(e->unclear_boxed ? e->unclear_box : NULL);
 			damage(e->colour, e->unclear_boxed ? e->unclear_box : NULL);
 		}
+		if (mask == GL_COLOR_BUFFER_BIT && later_for(e)) {
+			struct later_texture *t = later_texture(e->colour);
+			GLint box[4] = { 0, 0, t != NULL ? t->width : 0, t != NULL ? t->height : 0 };
+
+			/* (left out: nothing to do, but all of it is that colour now) */
+			if (e->unclear == 0) {
+				box[2] = box[3] = 0;
+			} else if (e->unclear_boxed) {
+				memcpy(box, e->unclear_box, sizeof(box));
+			}
+			if (later_clear(e, box, !glIsEnabled(GL_SCISSOR_TEST), e->unclear_colour)) {
+				e->unclear = 0;
+			}
+		}
 	} else {
 		pass_box(NULL);
+		later_all(e, LATER_DRAW);
 		glClear(mask);
 	}
 	EAGL_LEAVE(e, 0x58);
@@ -2481,11 +2605,12 @@ static const char plain_fragment[] =
     "#version 300 es\n"
     "uniform lowp sampler2D texture0;\n"
     "uniform lowp float textured;\n"
+    "uniform highp vec4 place;\n"          /* (what a texel is of the texture, and where the first is) */
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "out lowp vec4 result;\n"
     "void main() {\n"
-    "  result = textured > 0.5 ? color * texture(texture0, texcoord / vec2(textureSize(texture0, 0))) : color;\n"
+    "  result = textured > 0.5 ? color * texture(texture0, texcoord * place.xy + place.zw) : color;\n"
     "}\n";
 
 /*
@@ -3005,6 +3130,7 @@ clear_now(struct eagl *e)
 	if (e->unclear == 0) {
 		return;
 	}
+	later_all(e, LATER_DRAW);
 	boxed = glIsEnabled(GL_SCISSOR_TEST);
 	glGetIntegerv(GL_SCISSOR_BOX, box);
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
@@ -3828,13 +3954,24 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->plain = plain_program(plain_fragment, "as they are");
 			e->plain_matrix = glGetUniformLocation(e->plain, "vertex_matrix");
 			e->plain_textured = glGetUniformLocation(e->plain, "textured");
+			e->plain_place = glGetUniformLocation(e->plain, "place");
 		}
+		later_ours(e->plain, e->plain_place);           /* (its uniforms are about to be set past later.h) */
 		program = e->plain;
 	}
 	census_draw(e, function, rows == 1 ? CENSUS_TABLE : CENSUS_PLAIN);
 	glUseProgram(program);
 	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 	if (program == e->plain) {
+		GLint wide = 1, high = 1;
+
+		if (e->bound[0] != 0) {
+			glActiveTexture(GL_TEXTURE0);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &wide);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &high);
+			glActiveTexture(GL_TEXTURE0 + e->unit);
+		}
+		glUniform4f(e->plain_place, 1.f / (GLfloat)(wide > 0 ? wide : 1), 1.f / (GLfloat)(high > 0 ? high : 1), 0, 0);
 		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
 	}
 	for (GLuint i = 0; i < 3; i++) {
@@ -3917,7 +4054,14 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace("glUniformMatrix4fv(%d, %d, %d, %p)\n", location, count, transpose, (const void *)value);
 		eagl_trace_floats(value, 16);
 	}
-	e->matrix = value;
+	/*
+	 * (Where CoreAnimation keeps its matrix, and changes it. Not one on the caller's stack, which is made for one draw:
+	 * the wallpaper behind the Home screen's top row is drawn with such a one, and the next draw with no program, the
+	 * first step of the blur behind the row of applications, was then drawn with whatever lay there.)
+	 */
+	if ((uintptr_t)value - (uintptr_t)&e >= 1u << 20) {
+		e->matrix = value;
+	}
 	if (e->tprogram_count != 0) {
 		struct tight_program *p = tight_program_of(e, e->program);
 
@@ -3928,8 +4072,267 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 			}
 		}
 	}
-	glUniformMatrix4fv(location, count, transpose, value);
+	if (transpose || value == NULL || !later_uniform(e, location, VALUE_M4, count, value)) {
+		glUniformMatrix4fv(location, count, transpose, value);
+	}
 	EAGL_LEAVE(e, 0x1368);
+}
+
+/* ---- the state later.h keeps count of: each call goes on to Mesa too, but for uniforms and filters, which wait */
+
+#define LATER_UNIFORM(name, offset, kind, count, values, format, ...) \
+	struct eagl *e = context; \
+	EAGL_ENTER(e, offset); \
+	if (eagl_tracing) { \
+		eagl_trace(#name format "\n", __VA_ARGS__); \
+		eagl_trace_floats(values, count * value_floats[kind]); \
+	} \
+	if (!later_uniform(e, location, kind, count, values))
+
+static void
+my_glUniform1fv(void *context, GLint location, GLsizei count, const GLfloat *value)
+{
+	LATER_UNIFORM(glUniform1fv, 0x1318, VALUE_1F, count, value, "(%d, %d)", location, count) {
+		glUniform1fv(location, count, value);
+	}
+	EAGL_LEAVE(e, 0x1318);
+}
+
+static void
+my_glUniform2fv(void *context, GLint location, GLsizei count, const GLfloat *value)
+{
+	LATER_UNIFORM(glUniform2fv, 0x1320, VALUE_2F, count, value, "(%d, %d)", location, count) {
+		glUniform2fv(location, count, value);
+	}
+	EAGL_LEAVE(e, 0x1320);
+}
+
+static void
+my_glUniform3fv(void *context, GLint location, GLsizei count, const GLfloat *value)
+{
+	LATER_UNIFORM(glUniform3fv, 0x1328, VALUE_3F, count, value, "(%d, %d)", location, count) {
+		glUniform3fv(location, count, value);
+	}
+	EAGL_LEAVE(e, 0x1328);
+}
+
+static void
+my_glUniform4fv(void *context, GLint location, GLsizei count, const GLfloat *value)
+{
+	LATER_UNIFORM(glUniform4fv, 0x1330, VALUE_4F, count, value, "(%d, %d)", location, count) {
+		glUniform4fv(location, count, value);
+	}
+	EAGL_LEAVE(e, 0x1330);
+}
+
+static void
+my_glUniform1f(void *context, GLint location, GLfloat x)
+{
+	const GLfloat value[1] = { x };
+	LATER_UNIFORM(glUniform1f, 0x12d8, VALUE_1F, 1, value, "(%d)", location) {
+		glUniform1f(location, x);
+	}
+	EAGL_LEAVE(e, 0x12d8);
+}
+
+static void
+my_glUniform4f(void *context, GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+	const GLfloat value[4] = { x, y, z, w };
+	LATER_UNIFORM(glUniform4f, 0x12f0, VALUE_4F, 1, value, "(%d)", location) {
+		glUniform4f(location, x, y, z, w);
+	}
+	EAGL_LEAVE(e, 0x12f0);
+}
+
+static void
+my_glUniform1i(void *context, GLint location, GLint x)
+{
+	const union { GLint i; GLfloat f; } value[1] = { { .i = x } };
+	LATER_UNIFORM(glUniform1i, 0x12f8, VALUE_1I, 1, &value->f, "(%d, %d)", location, x) {
+		glUniform1i(location, x);
+	}
+	EAGL_LEAVE(e, 0x12f8);
+}
+
+static void
+my_glTexParameteri(void *context, GLenum target, GLenum name, GLint value)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x988);
+	if (eagl_tracing) {
+		eagl_trace("glTexParameteri(%#x, %#x, %d)\n", target, name, value);
+	}
+	if (!later_parameter(e, target, name, value)) {
+		later_all(e, LATER_CALL);
+		glTexParameteri(target, name, value);
+	}
+	EAGL_LEAVE(e, 0x988);
+}
+
+static void
+my_glEnable(void *context, GLenum what)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x248);
+	if (eagl_tracing) {
+		eagl_trace("glEnable(%#x)\n", what);
+	}
+	if (later_capability_counts(what)) {
+		later_all(e, LATER_CALL);
+	}
+	later_capability(e, what, true);
+	glEnable(what);
+	EAGL_LEAVE(e, 0x248);
+}
+
+static void
+my_glDisable(void *context, GLenum what)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x200);
+	if (eagl_tracing) {
+		eagl_trace("glDisable(%#x)\n", what);
+	}
+	if (later_capability_counts(what)) {
+		later_all(e, LATER_CALL);
+	}
+	later_capability(e, what, false);
+	glDisable(what);
+	EAGL_LEAVE(e, 0x200);
+}
+
+static void
+my_glBlendFunc(void *context, GLenum source, GLenum destination)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x40);
+	if (eagl_tracing) {
+		eagl_trace("glBlendFunc(%#x, %#x)\n", source, destination);
+	}
+	if (later_for(e)) {
+		later.source = source;
+		later.destination = destination;
+		later.separate = false;
+	}
+	glBlendFunc(source, destination);
+	EAGL_LEAVE(e, 0x40);
+}
+
+static void
+my_glBlendFuncSeparate(void *context, GLenum source, GLenum destination, GLenum source_alpha, GLenum destination_alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0xa88);
+	if (eagl_tracing) {
+		eagl_trace("glBlendFuncSeparate(%#x, %#x, %#x, %#x)\n", source, destination, source_alpha, destination_alpha);
+	}
+	later_all(e, LATER_CALL);
+	if (later_for(e)) {
+		later.separate = true;          /* (draws go their own way until glBlendFunc()) */
+	}
+	glBlendFuncSeparate(source, destination, source_alpha, destination_alpha);
+	EAGL_LEAVE(e, 0xa88);
+}
+
+static void
+my_glColorMask(void *context, GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x190);
+	if (eagl_tracing) {
+		eagl_trace("glColorMask(%d, %d, %d, %d)\n", red, green, blue, alpha);
+	}
+	later_all(e, LATER_CALL);
+	if (later_for(e)) {
+		later.paused = !red || !green || !blue || !alpha;
+	}
+	glColorMask(red, green, blue, alpha);
+	EAGL_LEAVE(e, 0x190);
+}
+
+static void
+my_glClearColor(void *context, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x68);
+	if (eagl_tracing) {
+		eagl_trace("glClearColor(%g, %g, %g, %g)\n", (double)red, (double)green, (double)blue, (double)alpha);
+	}
+	e->clear_colour[0] = red, e->clear_colour[1] = green, e->clear_colour[2] = blue, e->clear_colour[3] = alpha;
+	glClearColor(red, green, blue, alpha);
+	EAGL_LEAVE(e, 0x68);
+}
+
+static void
+my_glViewport(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0xa80);
+	if (eagl_tracing) {
+		eagl_trace("glViewport(%d, %d, %d, %d)\n", x, y, width, height);
+	}
+	if (later_for(e)) {
+		later.view[0] = x, later.view[1] = y, later.view[2] = width, later.view[3] = height;
+	}
+	glViewport(x, y, width, height);
+	EAGL_LEAVE(e, 0xa80);
+}
+
+static void
+my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x7e0);
+	if (eagl_tracing) {
+		eagl_trace("glScissor(%d, %d, %d, %d)\n", x, y, width, height);
+	}
+	if (later_for(e)) {
+		later.box[0] = x, later.box[1] = y, later.box[2] = width, later.box[3] = height;
+	}
+	glScissor(x, y, width, height);
+	EAGL_LEAVE(e, 0x7e0);
+}
+
+static void
+my_glEnableVertexAttribArray(void *context, GLuint index)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1008);
+	if (eagl_tracing) {
+		eagl_trace("glEnableVertexAttribArray(%u)\n", index);
+	}
+	if (later_for(e) && index < 8) {
+		later.arrays[index].on = true;
+	}
+	glEnableVertexAttribArray(index);
+	EAGL_LEAVE(e, 0x1008);
+}
+
+static void
+my_glDisableVertexAttribArray(void *context, GLuint index)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1010);
+	if (eagl_tracing) {
+		eagl_trace("glDisableVertexAttribArray(%u)\n", index);
+	}
+	if (later_for(e) && index < 8) {
+		later.arrays[index].on = false;
+	}
+	glDisableVertexAttribArray(index);
+	EAGL_LEAVE(e, 0x1010);
 }
 
 static void
@@ -3947,6 +4350,7 @@ my_glVertexAttribPointer(void *context, GLuint index, GLint size, GLenum type, G
 		e->arrays[index].stride = stride;
 		e->arrays[index].size = size;
 		e->arrays[index].type = type;
+		later.arrays[index].normalized = normalized != 0;
 	}
 	glVertexAttribPointer(index, size, type, normalized, stride, pointer);
 	EAGL_LEAVE(e, 0x1000);
@@ -3973,9 +4377,15 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	}
 	bounded = tight_draw(e, mode, 0, NULL, first, count, scissor);
 	pass_box(bounded ? scissor : NULL);
+	if (pass_lines_left != 0) {
+		pass_line_draw(e, bounded ? scissor : NULL);
+	}
 	damage(e->colour, bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
+	} else if (e->unclear == 0 && later_draw(e, mode, 0, NULL, first, count, bounded ? scissor : NULL)) {
+		/* it is drawn later */
+	} else if (later_all(e, LATER_DRAW), false) {
 	} else if (group_draw_begin(e, enabled)) {
 		if (bounded) {
 			tight_scissor(e, scissor);
@@ -4028,9 +4438,15 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	}
 	bounded = tight_draw(e, mode, type, indices, 0, count, scissor);
 	pass_box(bounded ? scissor : NULL);
+	if (pass_lines_left != 0) {
+		pass_line_draw(e, bounded ? scissor : NULL);
+	}
 	damage(e->colour, bounded ? scissor : NULL);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
+	} else if (e->unclear == 0 && later_draw(e, mode, type, indices, 0, count, bounded ? scissor : NULL)) {
+		/* it is drawn later */
+	} else if (later_all(e, LATER_DRAW), false) {
 	} else if (group_draw_begin(e, enabled)) {
 		if (bounded) {
 			tight_scissor(e, scissor);
@@ -4072,6 +4488,7 @@ my_glFinish(void *context)
 		eagl_trace("glFinish()\n");
 	}
 	clear_now(e);
+	later_all(e, LATER_FINISH);
 	glFinish();
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0x2d0);
@@ -4089,7 +4506,12 @@ my_glFlush(void *context)
 	}
 	clear_now(e);
 	began = now_us();
-	glFlush();
+	if (later_waits(e)) {
+		later.flushes++;        /* (more of the same picture is to come: see tvpi_gl_copy_surface()) */
+	} else {
+		later_all(e, LATER_FLUSHED);
+		glFlush();
+	}
 	e->flushing += now_us() - began;
 	frame_end(e, false);
 	EAGL_LEAVE(e, 0x2d8);
@@ -4106,6 +4528,7 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
 	if (wait_for_frames) {
+		later_all(e, LATER_FINISH);
 		glFinish();
 		frame_end(e, true);
 	} else {
@@ -4127,6 +4550,8 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	EAGL_ENTER(e, 0x1e0);
 	clear_now(e);
 	for (GLsizei i = 0; i < n; i++) {
+		const bool now = later_delete(e, textures[i]);
+
 		image_forget(e, textures[i]);
 		vblur_forget(e, textures[i]);
 		group_forget(e, textures[i]);
@@ -4134,8 +4559,10 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 		if (textures[i] == e->colour) {
 			e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
 		}
+		if (now) {
+			glDeleteTextures(1, &textures[i]);
+		}
 	}
-	glDeleteTextures(n, textures);
 	EAGL_LEAVE(e, 0x1e0);
 }
 
@@ -4219,10 +4646,16 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		later_touch(e, e->bound[e->unit], LATER_TOUCHED);
+		if (level == 0) {
+			later_size(e->bound[e->unit], width, height, internal == GL_RGBA && type == GL_UNSIGNED_BYTE, false);
+		}
 		group_forget(e, e->bound[e->unit]);
 		if (level == 0) {
 			tight_specified(e, e->bound[e->unit], width, height);
 		}
+	} else {
+		later_all(e, LATER_CALL);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
@@ -4248,6 +4681,7 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		later_touch(e, e->bound[e->unit], LATER_TOUCHED);
 		damage(e->bound[e->unit], NULL);
 		tight_lost(e, e->bound[e->unit]);
 	}
@@ -4271,6 +4705,7 @@ my_glCopyTexSubImage2D(void *context, GLenum target, GLint level, GLint x0, GLin
 		eagl_trace("glCopyTexSubImage2D(%#x, %d, %d, %d, %d, %d, %d, %d)\n", target, level, x0, y0, x, y, width, height);
 	}
 	clear_now(e);
+	later_all(e, LATER_CALL);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		damage(e->bound[e->unit], NULL);
 		tight_lost(e, e->bound[e->unit]);
@@ -4378,6 +4813,12 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	if (level == 0) {
 		note_format("compressed", internal, 0, 0, width, height);
 	}
+	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		later_touch(e, e->bound[e->unit], LATER_TOUCHED);
+		if (level == 0) {
+			later_size(e->bound[e->unit], width, height, false, false);
+		}
+	}
 	if (told < 40 && compressed_say) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
 	}
@@ -4464,6 +4905,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 
 	EAGL_ENTER(e, 0x1530);
 	clear_now(e);
+	if (later_names(e->framebuffer)) {
+		later_all(e, LATER_ATTACHED);
+	}
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
 		pass_end();
@@ -4486,6 +4930,9 @@ my_glDeleteFramebuffers(void *context, GLsizei n, const GLuint *framebuffers)
 	EAGL_ENTER(e, 0x1510);
 	clear_now(e);
 	for (GLsizei i = 0; i < n; i++) {
+		if (later_names(framebuffers[i])) {
+			later_all(e, LATER_DELETED);
+		}
 		if (framebuffers[i] == e->framebuffer) {
 			e->framebuffer = e->colour = 0;
 		}
@@ -4721,6 +5168,7 @@ my_glLinkProgram(void *context, GLuint program)
 		say("hakios-gl: A PROGRAM DOES NOT LINK (program %u): %s\n", program, said);
 	} else {
 		tight_linked(e, program);
+		later_linked(e, program);
 	}
 	EAGL_LEAVE(e, 0x12c0);
 }
@@ -4738,6 +5186,8 @@ my_glDeleteProgram(void *context, GLuint name)
 		if (p != NULL) {
 			*p = e->tprograms[--e->tprogram_count];
 		}
+		later_all(e, LATER_CALL);
+		later_program_gone(name);
 		glDeleteProgram(name);
 	} else {
 		glDeleteShader(name);
@@ -4892,6 +5342,8 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	image->invert = invert;
 	image->width = width;
 	image->height = height;
+	later_touch(e, (GLuint)texture, LATER_TOUCHED);
+	later_size((GLuint)texture, width, height, false, true);
 	note_format(invert ? "IOSurface shown, inverted" : "IOSurface shown", image->internal, image->format, image->type, width,
 	    height);
 	if (shown++ < 24) {
@@ -4945,6 +5397,8 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	image->height = (GLsizei)IOSurfaceGetHeight(surface);
 	image->internal = image->format = GL_BGRA;
 	image->type = GL_UNSIGNED_BYTE;
+	later_touch(e, (GLuint)texture, LATER_TOUCHED);
+	later_size((GLuint)texture, image->width, image->height, false, true);
 	/*
 	 * A surface with no pixel format is memory CoreAnimation has made a surface around: a
 	 * picture to be shown, as an application has drawn it. Those that come this way are mostly
@@ -5082,6 +5536,12 @@ install(void)
 		}
 		all_shaders = strstr(arguments, "glshaders=1") != NULL;
 		census_on = strstr(arguments, "glcensus=1") != NULL;
+		if ((argument = strstr(arguments, "glpasses=")) != NULL) {
+			char *end;
+
+			pass_lines_at = now_us() + strtoull(argument + 9, &end, 10) * 1000000;
+			pass_lines_left = *end == ',' ? (unsigned)strtoul(end + 1, NULL, 10) : 100;
+		}
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
@@ -5094,6 +5554,17 @@ install(void)
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		tight_on = strstr(arguments, "gltight=0") == NULL;
 		compressed_say = strstr(arguments, "glcompressed=1") != NULL;
+		later.on = strstr(arguments, "gllater=0") == NULL && tight_on;
+		later.check = strstr(arguments, "gllater=check") != NULL;
+		later_soft = strstr(arguments, "gllater_soft=1") != NULL;
+		later.still = strstr(arguments, "gllater_move=0") != NULL;
+		later.same = strstr(arguments, "gllater_same=1") != NULL;
+		later.only = strstr(arguments, "gllater_only=") != NULL ? atoi(strstr(arguments, "gllater_only=") + 13) : 0;
+		later.full = strstr(arguments, "gllater_twins=0") != NULL;
+		later.split = strstr(arguments, "gllater_again=0") != NULL;
+		later.real = strstr(arguments, "gllater_fold=0") != NULL;
+		later.square = strstr(arguments, "gllater_round=0") != NULL;
+		later.near = strstr(arguments, "gllater_near=") != NULL ? atoi(strstr(arguments, "gllater_near=") + 13) : 2;
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);
@@ -5333,6 +5804,7 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 	}
 	tvpi_gl_copies_before_end += image->drawn;     /* (frame_end() has not copied the frame into `from` yet) */
 	clear_now(e);
+	later_all(e, LATER_SHOWN);
 	{
 		/*
 		 * What it lacks, to whole tiles of the V3D (64 x 64 for these pixels; in the texture's rows, and in the
@@ -5373,6 +5845,9 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 			display_pixels += (uint64_t)box_pixels(box);
 			display_boxes++;
 			display_blit(e, image, d->texture, box);
+			if (pass_lines()) {
+				say("gl-pass: to the display: %d,%d+%dx%d\n", box[0], box[1], box[2] - box[0], box[3] - box[1]);
+			}
 		}
 	}
 	if (damage_check) {
@@ -5385,6 +5860,10 @@ tvpi_gl_copy_surface(IOSurfaceRef from, IOSurfaceRef to)
 	}
 	if (image->mirror == 0) {
 		tvpi_gl_copies_refused++;       /* (the stand-in: the frame itself is the caller's to copy) */
+		if (later_soft) {
+			surface_settle(e, from);
+			image->displayed = true;
+		}
 		return false;
 	}
 	/* out to the kernel now (Mesa may hold a job back), without waiting for the GPU (see frame_end()) */
