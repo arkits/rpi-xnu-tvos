@@ -1509,7 +1509,7 @@ gl_test_start(void)
 }
 
 /*
- * Boot-arg tvpi_top=1: every 10 s, the five processes that used the most CPU in those 10 s (100% is one core), as
+ * Boot-arg tvpi_top=1: every 10 s, the twelve processes that used the most CPU in those 10 s (100% is one core), as
  * "top: name[pid] N%, ...". From configd, which runs as root and early. (libproc.h's, which the tvOS SDK leaves out.)
  */
 extern int proc_listallpids(void *buffer, int buffersize);
@@ -1521,6 +1521,7 @@ struct tvpi_taskinfo {
 	    threadnum, numrunning, priority;
 };
 #define TVPI_TOP_MOST 1024
+#define TVPI_TOP_TOLD 12
 
 static void
 top_report(void)
@@ -1529,9 +1530,10 @@ top_report(void)
 	static uint64_t cpu_before[TVPI_TOP_MOST];
 	static int count_before;
 	static uint64_t at_before;
-	int pids[TVPI_TOP_MOST], top[5] = { -1, -1, -1, -1, -1 };
+	int pids[TVPI_TOP_MOST], top[TVPI_TOP_TOLD];
 	uint64_t cpu[TVPI_TOP_MOST], delta[TVPI_TOP_MOST], now = mach_absolute_time();
 
+	memset(top, -1, sizeof(top));
 	int count = proc_listallpids(pids, sizeof(pids));
 	if (count <= 0) {
 		return;
@@ -1543,29 +1545,29 @@ top_report(void)
 		struct tvpi_taskinfo info;
 		cpu[i] = proc_pidinfo(pids[i], 4 /* PROC_PIDTASKINFO */, 0, &info, sizeof(info)) == (int)sizeof(info) ?
 		    info.total_user + info.total_system : 0;
-		delta[i] = 0;
+		delta[i] = cpu[i];                  /* (all of it, if it was started since) */
 		for (int k = 0; k < count_before; k++) {
 			if (pids_before[k] == pids[i]) {
 				delta[i] = cpu[i] > cpu_before[k] ? cpu[i] - cpu_before[k] : 0;
 				break;
 			}
 		}
-		for (int k = 0; k < 5; k++) {
+		for (int k = 0; k < TVPI_TOP_TOLD; k++) {
 			if (delta[i] != 0 && (top[k] < 0 || delta[i] > delta[top[k]])) {
-				memmove(&top[k + 1], &top[k], sizeof(int) * (size_t)(4 - k));
+				memmove(&top[k + 1], &top[k], sizeof(int) * (size_t)(TVPI_TOP_TOLD - 1 - k));
 				top[k] = i;
 				break;
 			}
 		}
 	}
-	if (at_before != 0 && top[0] >= 0) {
-		char line[400];
+	if (top[0] >= 0) {                          /* (the first time: since the machine started) */
+		char line[800];
 		int n = snprintf(line, sizeof(line), "top:");
 		uint64_t elapsed = now - at_before, all = 0;
 		for (int i = 0; i < count; i++) {
 			all += delta[i];
 		}
-		for (int k = 0; k < 5 && top[k] >= 0 && n < (int)sizeof(line); k++) {
+		for (int k = 0; k < TVPI_TOP_TOLD && top[k] >= 0 && n < (int)sizeof(line); k++) {
 			char name[64] = "?";
 			proc_name(pids[top[k]], name, sizeof(name));
 			n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d] %llu%%,", name, pids[top[k]],

@@ -651,7 +651,7 @@ places while the window server's GL thread sat idle. QEMU reproduces it with the
 (`WSGL_NET=1 scripts/test-wsgl.sh`): 200,000-330,000 traps a second for about eight minutes. Two reports say who:
 - the kernel counts traps by process and prints the top three every 10 s, `pi: crypto traps by process:
   name[pid] N% (at <pc less the shared cache's slide>)`; `ipsw dyld a2s` names the address;
-- boot-arg `tvpi_top=1` has libtvpi (in configd) print `top: name[pid] N%, ...`, the five processes that used the
+- boot-arg `tvpi_top=1` has libtvpi (in configd) print `top: name[pid] N%, ...`, the twelve processes that used the
   most CPU in the last 10 s, from `proc_pidinfo(PROC_PIDTASKINFO)`.
 
 They were nsurlsessiond (a background download: AES-GCM, corecrypto's `Decrypt_Main_Loop`),

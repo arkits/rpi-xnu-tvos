@@ -44,6 +44,18 @@ LEAN = [
     # iCloud Private Relay and network extensions' proxy: on the Pi, 135-145% for some 40 s once Ethernet has a lease,
     # while the Home screen scrolled at 4-11 frames a second (few of it the crypto traps: ~1000 a second)
     'com.apple.networkserviceproxy',
+    # The first minute after a start, when all four of the Pi's processors are busy (tvpi_top=1): Siri's speech and
+    # shortcuts, fitness, HomePod, AirPods and Bluetooth, trials, reports to Apple, updates of accessories
+    'com.apple.corespeechd', 'com.apple.siriactionsd', 'com.apple.siriknowledged', 'com.apple.fitcore',
+    'com.apple.homepodsettingsd', 'com.apple.homehubd', 'com.apple.cloudpaird', 'com.apple.bluetoothuserd',
+    'com.apple.StatusKitAgent', 'com.apple.triald', 'com.apple.rtcreportingd', 'com.apple.diagnosticspushd',
+    'com.apple.OTACrashCopier', 'com.apple.accessoryupdaterd', 'com.apple.uarpassetmanagerd',
+    'com.apple.replicatord', 'com.apple.cmio.ContinuityCaptureAgent', 'com.apple.ap.adprivacyd',
+    # and those that look through photos, films and what was done, or keep language models, when the machine is idle or
+    # a while after the start (mediaanalysisd alone: 69% of a processor for tens of seconds)
+    'com.apple.photoanalysisd', 'com.apple.mediaanalysisd', 'com.apple.knowledgeconstructiond',
+    'com.apple.intelligenceplatformd', 'com.apple.modelcatalogd', 'com.apple.modelmanagerd',
+    'com.apple.generativeexperiencesd',
 ]
 
 def main():
@@ -75,9 +87,12 @@ def main():
                 job['StandardErrorPath'] = job['StandardOutPath'] = '/dev/console'
             kept[p] = job
     data['LaunchDaemons'] = kept
-    with open(path, 'wb') as f:
-        plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
-    print(f'trim-jobs: {len(kept)} jobs kept, {len(dropped)} dropped')
+    new = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+    same = open(path, 'rb').read() == new
+    if not same:
+        with open(path, 'wb') as f:
+            f.write(new)
+    print(f'trim-jobs: {len(kept)} jobs kept, {len(dropped)} dropped' + (': the same as before' if same else ''))
     if listing:
         for label in sorted(dropped):
             print('  -', label)

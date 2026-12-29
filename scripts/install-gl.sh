@@ -3,6 +3,7 @@
 # libtvpi, which starts the test once after each boot, and libtvpi-gl (userland/eagl: the window server on OpenGL ES,
 # used only with the boot-arg exec_env=backboardd:TVPI_GL=...). scripts/build-mesa.sh builds the first two. With them
 # go the audio server's plug-in for the HDMI sound (userland/audio) and VideoToolbox's for the HEVC decoder (userland/hevc).
+# Last, launchd's list of daemons is written again (tools/trim-jobs.py), if that changed; TRIM= leaves it alone.
 # usage: install-gl.sh ROOT      a mounted tvOS volume (the USB stick's: /Volumes/tvOS)
 #        install-gl.sh IMAGE     a disk image whose second partition is the tvOS root (build/usb-only/pi4-tvos-usb.img)
 # A file that is there already and the same is left alone.
@@ -43,5 +44,7 @@ HAL=System/Library/Audio/Plug-Ins/HAL/TvpiAudio.driver
 if diff -rq "$U/TvpiAudio.driver" "$R/$HAL" >/dev/null 2>&1; then echo "  $HAL: the same"; else
   rm -rf "${R:?}/$HAL"; cp -RX "$U/TvpiAudio.driver" "$R/$HAL"; echo "  $HAL: installed"
 fi
+# which daemons run (the original list is kept next to it, launchd.plist.orig)
+[ -n "${TRIM-yes}" ] && python3 "$RPX_ROOT/tools/trim-jobs.py" "$R" | sed 's/^/  /'
 sync
 echo "installed into $T"
